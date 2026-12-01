@@ -41,8 +41,18 @@ function recorder() {
     ) as AnyRecord;
 
   const raw: Array<{ strings: string[]; values: unknown[] }> = [];
-  const rawFn = (strings: TemplateStringsArray | string[], ...values: unknown[]) => {
-    raw.push({ strings: Array.from(strings as string[]), values });
+  // Prisma accepts either a tagged template or a pre-built `Prisma.Sql`.
+  // upsertAccountSummaries passes the latter (#450), so unwrap it here too.
+  const rawFn = (
+    strings: TemplateStringsArray | string[] | AnyRecord,
+    ...values: unknown[]
+  ) => {
+    const built = strings as AnyRecord;
+    if (Array.isArray(built.strings) && Array.isArray(built.values)) {
+      raw.push({ strings: Array.from(built.strings as string[]), values: built.values as unknown[] });
+    } else {
+      raw.push({ strings: Array.from(strings as string[]), values });
+    }
     return Promise.resolve([]);
   };
 
@@ -239,6 +249,24 @@ describe("destructive operations cannot cross networks", () => {
   it("pruneOldTransfers scopes, so pruning testnet leaves mainnet history alone", async () => {
     await db.pruneOldTransfers("testnet");
     expect(lastWhere("tokenTransfer", "deleteMany").network).toBe("testnet");
+  });
+
+  // The outage this guards: retention pruned `tokenTransfer` alone while the
+  // indexer wrote to four tables, so `HostFnLog` grew to 1,776 MB across 3.64
+  // million rows and filled the shared Supabase disk. The project went
+  // read-only, which stopped writes for wraith and Lens together, and clearing
+  // it meant truncating by hand. The same four tables `rollbackToLedger`
+  // enumerates must be pruned, or an unpruned one silently becomes the next
+  // 1.7 GB.
+  it("pruneOldTransfers prunes every indexed table, not just transfers", async () => {
+    await db.pruneOldTransfers("testnet");
+    for (const model of ["tokenTransfer", "nftTransfer", "hostFnLog", "lpShareTransfer"]) {
+      const where = lastWhere(model, "deleteMany");
+      expect(where.network).toBe("testnet");
+      // Pruning is by age, never by ledger: a quiet network's sequence number
+      // says nothing about how old a row is.
+      expect(where.ledgerClosedAt).toHaveProperty("lt");
+    }
   });
 });
 

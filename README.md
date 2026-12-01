@@ -1,6 +1,6 @@
 # Wraith 👻
 
-[![CI](https://github.com/Miracle656/wraith/actions/workflows/ci.yml/badge.svg)](https://github.com/Miracle656/wraith/actions/workflows/ci.yml)
+[![CI](https://github.com/gloam-labs/wraith/actions/workflows/ci.yml/badge.svg)](https://github.com/gloam-labs/wraith/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Stellar](https://img.shields.io/badge/Stellar-Soroban-black)](https://stellar.org)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
@@ -93,7 +93,7 @@ STELLAR_NETWORK="mainnet"
 SOROBAN_RPC_URL_MAINNET="https://mainnet.stellar.validationcloud.io/v1/<YOUR_API_KEY>"
 
 # Strongly recommended on mainnet: filter to specific contracts to reduce load
-SAC_CONTRACT_IDS="CTOKEN1...,CTOKEN2..."
+SAC_CONTRACT_IDS="CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM,CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBD2KM"
 START_LEDGER=
 PORT=3000
 ```
@@ -106,11 +106,16 @@ PORT=3000
 docker compose up -d db
 ```
 
-### 4. Run database migrations
+### 4. Create the schema
 
 ```bash
-npx prisma migrate dev --name init
+npm run db:push
 ```
+
+This is the same guarded convergence the service runs on startup. The committed
+migrations under `prisma/migrations/` are a change history, not an init script,
+and are not applied by startup — see
+[docs/drift-recovery.md](docs/drift-recovery.md) for why, with the evidence.
 
 ### 5. Seed the database (optional)
 
@@ -125,6 +130,22 @@ By default, this seeds `testnet`. To seed `mainnet`:
 ```bash
 npm run db:seed -- --network=mainnet
 ```
+
+### 6. Rebuild account summaries (maintenance)
+
+`AccountSummary` is maintained incrementally during indexing, but can be repaired per network from `TokenTransfer` with:
+
+```bash
+npm run backfill:summaries -- --network testnet
+```
+
+Flags:
+- `--network <testnet|mainnet>` *(required)* — rebuilds only the named network; the other network's rows are untouched.
+- `--dry-run` — scans transfers and prints how many summary rows would be inserted, updated, or deleted without writing anything.
+- `--accept-truncated-history` — required if older transfers for that network have already been pruned by `RETENTION_DAYS` (when the oldest stored transfer is newer than the oldest summary, or no transfers remain while summaries exist); without this flag the command refuses to shrink lifetime totals.
+- `--batch-size <num>` — rows per keyset page (overrides `BACKFILL_BATCH_SIZE`, default `5000`).
+
+The command pages `TokenTransfer` by keyset (`id`) and applies only the computed diff inside one transaction, so API readers never observe an empty `AccountSummary` table during a rebuild. Note that if retention pruning has already deleted older transfers, a rebuild can only recompute totals from the transfers still stored in Postgres unless `--accept-truncated-history` is passed explicitly.
 
 You can now query the seeded data:
 
@@ -198,6 +219,19 @@ npm run db:seed
 
 ***
 
+## Testing
+
+| Command | What it does |
+| ------- | ------------ |
+| `npm test` | Runs the unit suite. No coverage is collected, so it is the fastest full run and does **not** check the coverage floor. |
+| `npm run test:coverage` | The command CI runs. Collects coverage over `src/**/*.ts` — including source files no test imports, which then show at 0% — and fails if the global floor is not met. |
+| `npx jest src/__tests__/decoder.test.ts` | Runs a single test file quickly. No coverage, no floor — just the one file. |
+| `npm run test:watch` | Interactive watch mode. No coverage. |
+| `npm run test:integration` | Docker-based integration suite (separate config; needs the `docker compose -f docker-compose.test.yml` stack). |
+| `npm run test:chaos` | Chaos suite, also Docker-based. |
+
+***
+
 ## API Documentation
 
 ### REST API Specification
@@ -205,6 +239,7 @@ npm run db:seed
 A complete, production-grade OpenAPI 3.0 specification is generated from the shared Zod schemas used by the API handlers.
 
 - **[openapi.json](./docs/openapi.json)**
+- **[Client coverage](./docs/client-coverage.md)** — which of the Go, react-query and Python clients reaches which route group, and which gaps are deliberate
 
 You can use this file to explore the API, generate client SDKs, or import it into tools like:
 
@@ -212,11 +247,60 @@ You can use this file to explore the API, generate client SDKs, or import it int
 - [Postman](https://www.postman.com/)
 - [Redoc](https://redocly.com/redoc/)
 
+### GraphQL API
+
+Wraith also serves a GraphQL endpoint at **`POST /graphql`**, for the
+transfer and summary queries described by the schema in
+`src/graphql/server.ts`.
+
+**Persisted queries in production.** When `NODE_ENV` is `production`, the
+endpoint runs *persisted queries only*: the client sends no query text,
+just the SHA-256 hash of the query as
+`extensions.persistedQuery.sha256Hash`, and the server runs the query that
+hash maps to in the allow-list. A request with no hash, or with a hash that
+is not in the allow-list, is refused. Outside production, plain query text
+is accepted and the allow-list is only consulted for hashed requests.
+
+The allow-list is a JSON object of hash to query string, read from
+`PERSISTED_QUERIES_PATH`, or from `persisted-queries.json` in the working
+directory when that is unset. A starter `persisted-queries.json` holding
+the `health` query is committed, so a default deployment can answer at
+least that. Two failure modes are logged rather than silent:
+
+- **Missing file in production** — one warning
+  (`graphql.persisted_queries.missing`) when the list is first loaded.
+  Until the file exists, every GraphQL query is refused.
+- **Broken file** — a file that exists but does not parse, or is not an
+  object of hash to query string, logs an error
+  (`graphql.persisted_queries.invalid`) naming the path — never the
+  contents — and is treated as an empty list.
+
+Neither failure crashes the process.
+
+**Adding a query.** Save the query text to a `.graphql` file and run:
+
+```bash
+npm run graphql:persist -- path/to/query.graphql
+```
+
+The script hashes each query the same way clients do, merges the new
+entries into the allow-list (existing entries are kept), and writes it
+back. Commit the updated `persisted-queries.json` with your change and
+redeploy; the list is loaded once, at first use.
+
+**Environment keys.**
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `PERSISTED_QUERIES_PATH` | `./persisted-queries.json` | Path of the persisted-query allow-list. |
+| `GRAPHQL_MAX_DEPTH` | `10` | Maximum query depth the endpoint will run. |
+| `GRAPHQL_MAX_COST` | `1000` | Maximum query complexity (cost) the endpoint will run. |
+
 ### TypeScript / Node.js Library Reference
 
 Browse the complete generated API reference for Wraith's public modules:
 
-- **[TypeDoc API Reference](https://miracle656.github.io/wraith/)**
+- **[TypeDoc API Reference](https://gloam-labs.github.io/wraith/)**
 
 This includes full JSDoc documentation for all modules, types, and functions.
 
@@ -224,7 +308,7 @@ This includes full JSDoc documentation for all modules, types, and functions.
 
 ## Usage Examples
 
-Replace `GABC…WXYZ` with a real Stellar address and `http://localhost:3000` with your server's base URL.
+The examples below use deterministic seed data addresses (such as `GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF` for Alice and `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM` for Token A) and assume your server's base URL is `http://localhost:3000`.
 
 ### `GET /status` — Health check
 
@@ -239,15 +323,72 @@ const res = await fetch("http://localhost:3000/status");
 const data = await res.json();
 console.log(data);
 
-// Expected response
+// Expected response (healthy)
 // {
 //   "ok": true,
+//   "status": "healthy",
+//   "network": "testnet",
 //   "lastIndexedLedger": 51234567,
+//   "last_indexed_ledger": 51234567,
 //   "latestLedger": 51234568,
 //   "lagLedgers": 1,
 //   "startedAt": "2025-01-01T00:00:00.000Z",
 //   "uptimeSeconds": 3600,
-//   "totalIndexed": 15000
+//   "totalIndexed": 15000,
+//   "networks": {
+//     "testnet": {
+//       "lastIndexedLedger": 51234567,
+//       "latestLedger": 51234568,
+//       "lagLedgers": 1,
+//       "running": true
+//     }
+//   },
+//   "dependencies": {
+//     "railsUsable": true,
+//     "dependencies": {},
+//     "boundMs": 900000
+//   },
+//   "dependency_status_bound_ms": 900000,
+//   "cache": {
+//     "enabled": false,
+//     "state": "disabled",
+//     "serving": false
+//   }
+// }
+
+// Expected response (degraded — HTTP 200 with X-Data-Stale: true when RPC is down)
+// {
+//   "ok": true,
+//   "status": "degraded",
+//   "network": "testnet",
+//   "stale": true,
+//   "as_of_ledger": 51234567,
+//   "lastIndexedLedger": 51234567,
+//   "last_indexed_ledger": 51234567,
+//   "latestLedger": null,
+//   "lagLedgers": null,
+//   "startedAt": "2025-01-01T00:00:00.000Z",
+//   "uptimeSeconds": 3600,
+//   "totalIndexed": 15000,
+//   "networks": {
+//     "testnet": {
+//       "lastIndexedLedger": 51234567,
+//       "latestLedger": null,
+//       "lagLedgers": null,
+//       "running": true
+//     }
+//   },
+//   "dependencies": {
+//     "railsUsable": true,
+//     "dependencies": {},
+//     "boundMs": 900000
+//   },
+//   "dependency_status_bound_ms": 900000,
+//   "cache": {
+//     "enabled": false,
+//     "state": "disabled",
+//     "serving": false
+//   }
 // }
 ```
 
@@ -257,15 +398,15 @@ console.log(data);
 
 ```bash
 # curl — all incoming transfers
-curl "http://localhost:3000/transfers/incoming/GABCDEFGHIJKLMNOPQRSTUVWXYZ"
+curl "http://localhost:3000/transfers/incoming/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
 
 # curl — filter by date window and page size
-curl "http://localhost:3000/transfers/incoming/GABCDEFGHIJKLMNOPQRSTUVWXYZ?fromDate=2025-01-01T00:00:00Z&limit=10"
+curl "http://localhost:3000/transfers/incoming/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF?fromDate=2025-01-01T00:00:00Z&limit=10"
 ```
 
 ```js
 // fetch
-const ADDRESS = "GABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 const res = await fetch(
   `http://localhost:3000/transfers/incoming/${ADDRESS}?fromDate=2025-01-01T00:00:00Z&limit=10`
 );
@@ -277,7 +418,7 @@ console.log(data);
 // axios
 import axios from "axios";
 
-const ADDRESS = "GABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 const { data } = await axios.get(
   `http://localhost:3000/transfers/incoming/${ADDRESS}`,
   {
@@ -291,23 +432,48 @@ console.log(data);
 
 // Expected response
 // {
-//   "hasMore": true,
-//   "nextCursor": "MTIzNDU=",
+//   "hasMore": false,
 //   "limit": 10,
 //   "offset": 0,
 //   "transfers": [
 //     {
-//       "id": 12345,
-//       "contractId": "CB64D3G7SM2RTH6ISYIG4P2IYYD6J2OFR6B",
+//       "id": 4,
+//       "contractId": "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBD2KM",
 //       "eventType": "transfer",
-//       "fromAddress": "GABCDEFGHIJKLMNOPQRSTUVWXYZ",
-//       "toAddress":   "GABCDEFGHIJKLMNOPQRSTUVWXYZ",
-//       "amount":        "10000000000",
-//       "displayAmount": "1000.0000000",
-//       "ledger": 51234567,
-//       "ledgerClosedAt": "2025-01-01T12:00:00Z",
-//       "txHash": "0000000000000000000000000000000000000000000000000000000000000000",
-//       "eventId": "12345-1"
+//       "fromAddress": "GCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCWWHF",
+//       "toAddress":   "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+//       "amount":        "40000000",
+//       "displayAmount": "4.0000000",
+//       "ledger": 2004,
+//       "ledgerClosedAt": "2025-02-01T00:00:00.000Z",
+//       "txHash": "txhash-integration-multi",
+//       "eventId": "integration-004"
+//     },
+//     {
+//       "id": 2,
+//       "contractId": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+//       "eventType": "mint",
+//       "fromAddress": null,
+//       "toAddress":   "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+//       "amount":        "25000000",
+//       "displayAmount": "2.5000000",
+//       "ledger": 2002,
+//       "ledgerClosedAt": "2025-01-02T00:00:00.000Z",
+//       "txHash": "tx-mint-a-1",
+//       "eventId": "integration-002"
+//     },
+//     {
+//       "id": 1,
+//       "contractId": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+//       "eventType": "transfer",
+//       "fromAddress": "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBWWHF",
+//       "toAddress":   "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+//       "amount":        "10000000",
+//       "displayAmount": "1.0000000",
+//       "ledger": 2001,
+//       "ledgerClosedAt": "2025-01-01T00:00:00.000Z",
+//       "txHash": "tx-incoming-a-1",
+//       "eventId": "integration-001"
 //     }
 //   ]
 // }
@@ -326,13 +492,13 @@ console.log(data);
 
 ```bash
 # curl
-curl "http://localhost:3000/transfers/address/GABCDEFGHIJKLMNOPQRSTUVWXYZ"
+curl "http://localhost:3000/transfers/address/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
 ```
 
 ```js
 // fetch — with optional token-contract filter
-const ADDRESS = "GABCDEFGHIJKLMNOPQRSTUVWXYZ";
-const CONTRACT = "CB64D3G7SM2RTH6ISYIG4P2IYYD6J2OFR6B";
+const ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+const CONTRACT = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
 const res = await fetch(
   `http://localhost:3000/transfers/address/${ADDRESS}?contractId=${CONTRACT}&limit=20`
 );
@@ -340,26 +506,54 @@ const data = await res.json();
 console.log(data);
 
 // OData-style filters and projections are also supported:
-// `http://localhost:3000/transfers/address/${ADDRESS}?$filter=ledger gt 1000 and contains(contractId,'CB64')&$select=contractId,amount&cursor=...`
+// `http://localhost:3000/transfers/address/${ADDRESS}?$filter=ledger gt 1000 and contains(contractId,'CAAA')&$select=contractId,amount&cursor=...`
 
 // Expected response  (same shape as /transfers/incoming — adds "direction" per row)
 // {
-//   "hasMore": true,
+//   "hasMore": false,
 //   "limit": 20,
 //   "offset": 0,
 //   "transfers": [
 //     {
-//       "id": 12345,
-//       "contractId": "CB64D3G7SM2RTH6ISYIG4P2IYYD6J2OFR6B",
+//       "id": 3,
+//       "contractId": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
 //       "eventType": "transfer",
-//       "fromAddress": "GABCDEFGHIJKLMNOPQRSTUVWXYZ",
-//       "toAddress":   "GABCDEFGHIJKLMNOPQRSTUVWXYZ",
-//       "amount":        "10000000000",
-//       "displayAmount": "1000.0000000",
-//       "ledger": 51234567,
-//       "ledgerClosedAt": "2025-01-01T12:00:00Z",
-//       "txHash": "0000000000000000000000000000000000000000000000000000000000000000",
-//       "eventId": "12345-1",
+//       "fromAddress": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+//       "toAddress":   "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBWWHF",
+//       "amount":        "5000000",
+//       "displayAmount": "0.5000000",
+//       "ledger": 2003,
+//       "ledgerClosedAt": "2025-01-03T00:00:00.000Z",
+//       "txHash": "tx-outgoing-a-1",
+//       "eventId": "integration-003",
+//       "direction": "outgoing"
+//     },
+//     {
+//       "id": 2,
+//       "contractId": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+//       "eventType": "mint",
+//       "fromAddress": null,
+//       "toAddress":   "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+//       "amount":        "25000000",
+//       "displayAmount": "2.5000000",
+//       "ledger": 2002,
+//       "ledgerClosedAt": "2025-01-02T00:00:00.000Z",
+//       "txHash": "tx-mint-a-1",
+//       "eventId": "integration-002",
+//       "direction": "incoming"
+//     },
+//     {
+//       "id": 1,
+//       "contractId": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+//       "eventType": "transfer",
+//       "fromAddress": "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBWWHF",
+//       "toAddress":   "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+//       "amount":        "10000000",
+//       "displayAmount": "1.0000000",
+//       "ledger": 2001,
+//       "ledgerClosedAt": "2025-01-01T00:00:00.000Z",
+//       "txHash": "tx-incoming-a-1",
+//       "eventId": "integration-001",
 //       "direction": "incoming"
 //     }
 //   ]
@@ -372,12 +566,12 @@ console.log(data);
 
 ```bash
 # curl
-curl "http://localhost:3000/summary/GABCDEFGHIJKLMNOPQRSTUVWXYZ"
+curl "http://localhost:3000/summary/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
 ```
 
 ```js
 // fetch — narrow to a date window
-const ADDRESS = "GABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 const res = await fetch(
   `http://localhost:3000/summary/${ADDRESS}?fromDate=2025-01-01T00:00:00Z&toDate=2025-01-31T23:59:59Z`
 );
@@ -386,24 +580,25 @@ console.log(data);
 
 // Expected response
 // {
-//   "address": "GABCDEFGHIJKLMNOPQRSTUVWXYZ",
+//   "address": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
 //   "window": {
-//     "fromDate": "2025-01-01T00:00:00Z",
-//     "toDate":   "2025-01-31T23:59:59Z"
+//     "fromDate": "2025-01-01T00:00:00.000Z",
+//     "toDate":   "2025-01-31T23:59:59.000Z"
 //   },
 //   "tokens": [
 //     {
-//       "contractId":          "CB64D3G7SM2RTH6ISYIG4P2IYYD6J2OFR6B",
-//       "totalReceived":       "50000000000",
-//       "totalSent":           "10000000000",
-//       "netFlow":             "40000000000",
-//       "displayTotalReceived": "5000.0000000",
-//       "displayTotalSent":     "1000.0000000",
-//       "displayNetFlow":       "4000.0000000",
-//       "txCount": 42
+//       "contractId":           "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+//       "totalReceived":        "35000000",
+//       "totalSent":            "5000000",
+//       "netFlow":              "30000000",
+//       "displayTotalReceived": "3.5000000",
+//       "displayTotalSent":     "0.5000000",
+//       "displayNetFlow":       "3.0000000",
+//       "txCount": 3
 //     }
 //   ]
 // }
+```
 ```
 
 ***
@@ -422,6 +617,38 @@ body starts — so a client can tell a complete export from a partial one withou
 counting. Narrow with `address`, `contractId`, `fromLedger`/`toLedger` or
 `fromDate`/`toDate`, or raise `maxRows` up to 500 000.
 
+### CORS
+
+The read API answers every origin: `Access-Control-Allow-Origin: *`. That is
+deliberate — the data is public chain data, and a browser dashboard on any
+domain is the intended consumer. The same is true of GraphQL (read-only
+schema), the fee quote and the offramp quotes.
+
+The surfaces that are *not* public are restricted to the origins in
+`CORS_ALLOWED_ORIGINS` — a comma-separated list, matched exactly:
+
+| Surface | Routes |
+| ------- | ------ |
+| Offramp | `/offramp/orders*`, `/offramp/verify-bank`, `/offramp/trustline` |
+| Naira rails | `/ngn/*` |
+| Webhook subscriptions | `/webhooks` |
+| Metrics | `/metrics` |
+| Any other write | a route nobody has classified yet |
+
+A request from an origin that is not on that list is refused with `403` and
+the code `origin_not_allowed`, **before the route runs** — so a page on any
+site cannot create an offramp order. A request with **no `Origin` header** is
+always served: the mobile app, a server-to-server caller and `curl` all send
+none, and CORS has nothing to say about them.
+
+`POST /webhooks/linq` is the payout provider calling us. It is authenticated
+by an HMAC signature over the raw body, it gets no CORS headers at all, and it
+is never refused by the origin policy — a payment rail must not stop working
+because the list changed.
+
+`src/middleware/cors.ts` holds the whole table and the reasoning behind each
+row.
+
 ### Selecting a network
 
 Wraith stores testnet and mainnet rows in the same tables, discriminated by a
@@ -430,10 +657,10 @@ Every read route accepts a selector so a caller can say which one it wants:
 
 ```bash
 # query parameter
-curl "http://localhost:3000/transfers/incoming/GABC…?network=mainnet"
+curl "http://localhost:3000/transfers/incoming/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF?network=mainnet"
 
 # or a header — the query parameter wins if both are present
-curl -H "X-Network: mainnet" http://localhost:3000/transfers/incoming/GABC…
+curl -H "X-Network: mainnet" http://localhost:3000/transfers/incoming/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
 ```
 
 Omit it and you get the deployment's configured network (`STELLAR_NETWORK`,
@@ -458,12 +685,38 @@ both chains in a single round-trip:
 
 ```graphql
 {
-  testnet: transfers(address: "GABC…", network: TESTNET, includeTotal: true) { total hasMore }
-  mainnet: transfers(address: "GABC…", network: MAINNET, includeTotal: true) { total hasMore }
+  testnet: transfers(address: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", network: TESTNET, includeTotal: true) { total hasMore }
+  mainnet: transfers(address: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", network: MAINNET, includeTotal: true) { total hasMore }
 }
 ```
 
-**WebSockets** take it on the upgrade URL — `ws://host/subscribe/GABC…?network=mainnet`
+`transfers` accepts the same filters as the REST transfer routes, with the
+same validation — `limit` must be 1–200, `fromLedger`/`toLedger` are inclusive
+ledger bounds, `fromDate`/`toDate` are ISO 8601 datetimes with an offset,
+`eventTypes` is a list of `transfer`, `mint`, `burn` or `clawback`
+(case-insensitive), and `token` filters to one token contract like
+`contractId` does. `Transfer` carries the `id` REST already returns, and
+`TokenSummary` carries `displayTotalReceived`, `displayTotalSent` and
+`displayNetFlow` — the raw totals scaled by the token's decimals, as
+`GET /summary/:address` computes them.
+
+```graphql
+{
+  transfers(address: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", limit: 2, eventTypes: ["transfer"], fromLedger: 1000) {
+    transfers { id eventId amount displayAmount }
+    nextCursor
+    hasMore
+  }
+}
+```
+
+Page with the cursor, not the offset: pass the previous page's `nextCursor`
+back as `cursor` to continue. A malformed cursor is an error, not a silent
+first page — the list would otherwise restart from the top and loop forever.
+`cursor` and `offset` do not combine; when a cursor is given, the offset is
+ignored, exactly as on REST.
+
+**WebSockets** take it on the upgrade URL — `ws://host/subscribe/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF?network=mainnet`
 — and the stream is filtered to that network. A socket opened with an invalid or
 un-enabled selector is closed with code `1008` and the reason, rather than left
 open delivering nothing. GraphQL subscriptions work the same way on
@@ -473,7 +726,7 @@ open delivering nothing. GraphQL subscriptions work the same way on
 
 ### `GET /status`
 
-Indexer health — current ledger, network tip, lag, uptime.
+Indexer health — current ledger, network tip, lag, uptime, dependencies, and cache.
 
 ```bash
 curl http://localhost:3000/status
@@ -482,6 +735,7 @@ curl http://localhost:3000/status
 ```json
 {
   "ok": true,
+  "status": "healthy",
   "network": "testnet",
   "lastIndexedLedger": 5842100,
   "last_indexed_ledger": 5842100,
@@ -492,6 +746,17 @@ curl http://localhost:3000/status
   "totalIndexed": 12430,
   "networks": {
     "testnet": { "lastIndexedLedger": 5842100, "latestLedger": 5842102, "lagLedgers": 2, "running": true }
+  },
+  "dependencies": {
+    "railsUsable": true,
+    "dependencies": {},
+    "boundMs": 900000
+  },
+  "dependency_status_bound_ms": 900000,
+  "cache": {
+    "enabled": false,
+    "state": "disabled",
+    "serving": false
   }
 }
 ```
@@ -502,6 +767,19 @@ name the Prometheus gauge is exported under. Both always carry the same value.
 `network` names which chain the top-level fields describe — it follows the
 selector. `networks` reports every running loop regardless of the selector, so a
 single response shows one chain falling behind while the other is healthy.
+
+When RPC or rails are impaired, the route responds with HTTP 200 and `"status": "degraded"`,
+setting `stale: true`, `as_of_ledger`, and the `X-Data-Stale: true` response header.
+
+`dependencies` reports passive observations from real provider calls (never
+live probes) within `dependency_status_bound_ms`. Observations are
+last-call-wins, so a subsequent healthy call clears a prior failure
+immediately. Plain `4xx` client rejections (such as `400`, `404`, `422`) keep
+the provider `healthy` (`railsUsable: true`), while `401`/`403` auth or access
+rejections and `5xx` / unreachable hosts (`error`), timeouts (`timeout`), and
+surfaced `429` rate limits (`rate_limited`) mark it `unavailable`
+(`railsUsable: false`) using only that bounded vocabulary — never provider
+messages, URLs, or order IDs.
 
 ***
 
@@ -521,18 +799,29 @@ ledgers_indexed_total{network="mainnet"} 48213
 # HELP last_indexed_ledger Highest ledger sequence committed by the indexer, per network
 # TYPE last_indexed_ledger gauge
 last_indexed_ledger{network="mainnet"} 5842100
+# HELP transfers_stored_total Rows persisted by the indexer, per network and record type (fungible, nft, lp, host_fn)
+# TYPE transfers_stored_total counter
+transfers_stored_total{network="mainnet",type="fungible"} 182400
+transfers_stored_total{network="mainnet",type="nft"} 310
+transfers_stored_total{network="mainnet",type="lp"} 92
+transfers_stored_total{network="mainnet",type="host_fn"} 182802
+# HELP events_skipped_total Events dropped during ingest, by network and reason
+# TYPE events_skipped_total counter
+events_skipped_total{network="mainnet",reason="unrecognised"} 94100
+events_skipped_total{network="mainnet",reason="malformed"} 0
 ```
 
 | Metric | Type | Labels | What it says |
 | ------ | ---- | ------ | ------------ |
 | `ledgers_indexed_total` | counter | `network` | Ledgers the indexer has advanced through. A flat `rate()` on a network whose loop should be running means it has stalled. |
-| `transfers_stored_total` | counter | `network`, `type` | Rows persisted, split `fungible` / `nft` — one parse path can break while the other keeps working. |
+| `transfers_stored_total` | counter | `network`, `type` | Rows persisted, split `fungible` / `nft` / `lp` / `host_fn` — each comes off a distinct parse path and one can break while the others keep working. `host_fn` is the table that once grew to 1 776 MB; its write rate is the number an operator most needs to watch. |
 | `rpc_errors_total` | counter | `outcome` | Failed RPC attempts. `retry` counts attempts `withRetry` absorbed, `exhausted` counts calls that gave up — a degrading endpoint shows up in `retry` long before it fails a call. |
-| `events_skipped_total` | counter | `reason` | Events the decoder dropped. `unrecognised` is non-token events (normal); `malformed` is token events that failed to decode — a rising rate points at a non-standard contract or a decoder bug. |
+| `events_skipped_total` | counter | `network`, `reason` | Events dropped during ingest. `unrecognised` is non-token events (normal background noise); `malformed` is a fungible token event whose structure was invalid; `nft_parse` is an NFT event `parseNftTransferEvent` returned null for; `host_fn` is a host-function log event that threw during parse. All carry `network` so a rising count can be pinned to a chain in a process running multiple networks. |
 | `last_indexed_ledger` | gauge | `network` | Highest committed ledger. Against the chain tip, this is lag. |
 | `db_query_duration_seconds` | histogram | `operation` | Duration of instrumented DB operations, failures included. |
-| `http_requests_total` | counter | `method`, `route`, `status` | HTTP requests served. `route` is the Express route *pattern*, never the raw URL, so addresses never become label values; an unmatched request reports `route="unknown"`. |
-| `http_request_duration_seconds` | histogram | `method`, `route` | HTTP latency, 5 ms to 10 s. No `status` label — the split is rarely worth the extra series. |
+| `http_requests_total` | counter | `method`, `route`, `status` | HTTP requests served. `route` is the full Express route *pattern* (e.g. `/search`, `/offramp/rate`, `/accounts/:address/transfers`), never the raw URL, so addresses and dynamic parameters never become label values; an unmatched request reports `route="unknown"`. |
+| `http_request_duration_seconds` | histogram | `method`, `route` | HTTP latency, 5 ms to 40 s. Labeled by method and full route pattern. No `status` label — the split is rarely worth the extra series. |
+| `provider_request_duration_seconds` | histogram | `provider`, `operation`, `outcome` | Time inside a payment-provider call (Linq), separately from the request. Same unit and buckets as the HTTP histogram: `http_request_duration_seconds - provider_request_duration_seconds` is wraith's own time. `operation` is a fixed list (`offramp_order`, `bill_pay`, …), never a URL. |
 
 Standard `process_*` and `nodejs_*` metrics are exported alongside these.
 
@@ -579,21 +868,32 @@ per-chain condition — and a `503 down` verdict still reports every network.
 
 All token transfers **received** by an address.
 
-| Param        | Type   | Description                                  |
-| ------------ | ------ | -------------------------------------------- |
-| `network`    | string | `testnet` or `mainnet` (see above)           |
-| `contractId` | string | Filter to a specific token contract (`C...`) |
-| `fromLedger` | int    | Inclusive lower ledger bound                 |
-| `toLedger`   | int    | Inclusive upper ledger bound                 |
-| `limit`      | int    | Page size (max 200, default 50)              |
-| `offset`     | int    | Pagination offset                            |
+| Param          | Type   | Description |
+| -------------- | ------ | ----------- |
+| `network`      | string | `testnet` or `mainnet` (see above) |
+| `contractId`   | string | Filter to a specific token contract (`C...`) |
+| `token`        | string | Filter to a specific token contract (`C...`); the same filter as `contractId`, and it wins if both are sent |
+| `fromLedger`   | int    | Inclusive lower ledger bound |
+| `toLedger`     | int    | Inclusive upper ledger bound |
+| `fromDate`     | string | ISO 8601 inclusive lower bound on `ledgerClosedAt` |
+| `toDate`       | string | ISO 8601 inclusive upper bound on `ledgerClosedAt` |
+| `eventType`    | string | Comma-separated event types: `transfer`, `mint`, `burn`, `clawback` |
+| `limit`        | int    | Page size (1–200, default 50) |
+| `offset`       | int    | Pagination offset (default 0) |
+| `cursor`       | string | Opaque pagination cursor; continue from `nextCursor` |
+| `includeTotal` | bool   | Also return an exact `total`. Runs a COUNT over every match, so it is markedly slower; omit it and use `hasMore` / `nextCursor` |
+| `$filter`      | string | OData filter expression |
+| `$select`      | string | Comma-separated field list to return |
+
+The same parameters apply to `GET /transfers/outgoing/:address` and the combined
+`GET /transfers/address/:address` route, which adds a per-row `direction`.
 
 ```bash
 # All incoming transfers for an address
-curl "http://localhost:3000/transfers/incoming/GABC123..."
+curl "http://localhost:3000/transfers/incoming/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
 
 # Filter to a specific token, last 1000 ledgers
-curl "http://localhost:3000/transfers/incoming/GABC123...?contractId=CTOKEN...&fromLedger=5840000&limit=20"
+curl "http://localhost:3000/transfers/incoming/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF?contractId=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM&fromLedger=2000&limit=20"
 ```
 
 ***
@@ -603,7 +903,7 @@ curl "http://localhost:3000/transfers/incoming/GABC123...?contractId=CTOKEN...&f
 All token transfers **sent** by an address. Same query params as `/incoming`.
 
 ```bash
-curl "http://localhost:3000/transfers/outgoing/GABC123..."
+curl "http://localhost:3000/transfers/outgoing/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
 ```
 
 ***
@@ -613,8 +913,399 @@ curl "http://localhost:3000/transfers/outgoing/GABC123..."
 All token events emitted within a transaction.
 
 ```bash
-curl "http://localhost:3000/transfers/tx/abcdef1234567890..."
+curl "http://localhost:3000/transfers/tx/txhash-integration-multi"
 ```
+
+***
+
+### `GET /transfers/address/:address/export.csv`
+
+Downloads every transfer matching the filters as a CSV attachment. The same
+filters as the JSON transfer routes apply, minus pagination and OData —
+`limit`, `offset`, `cursor`, `$filter` and `$select` have no meaning in a
+streamed download. The handler caps the export at 10,000 rows.
+
+| Param        | Type   | Description |
+| ------------ | ------ | ----------- |
+| `network`    | string | `testnet` or `mainnet` (see above) |
+| `contractId` | string | Filter to a specific token contract (`C...`) |
+| `token`      | string | Filter to a specific token contract (`C...`); same filter as `contractId` and wins if both are sent |
+| `fromLedger` | int    | Inclusive lower ledger bound |
+| `toLedger`   | int    | Inclusive upper ledger bound |
+| `fromDate`   | string | ISO 8601 inclusive lower bound on `ledgerClosedAt` |
+| `toDate`     | string | ISO 8601 inclusive upper bound on `ledgerClosedAt` |
+| `eventType`  | string | Comma-separated event types: `transfer`, `mint`, `burn`, `clawback` |
+
+```bash
+curl -OJ "http://localhost:3000/transfers/address/<G-address>/export.csv?fromLedger=5840000&eventType=transfer,mint"
+```
+
+Columns: `id`, `contractId`, `eventType`, `fromAddress`, `toAddress`, `amount`,
+`displayAmount`, `ledger`, `ledgerClosedAt`, `txHash`, `eventId`, `isSac`,
+`createdAt`.
+
+***
+
+### `GET /summary/:address` · `GET /accounts/:address/summary`
+
+Aggregate token totals for one address, grouped by token contract. Both routes
+take the same path and query parameters. `/summary/:address` answers from
+indexed transfers and returns a `tokens` list; `/accounts/:address/summary`
+reads the materialized account-summary table and returns an `assets` list with
+the same totals plus `net` and `lastActivityAt`.
+
+| Param        | Type   | Description |
+| ------------ | ------ | ----------- |
+| `network`    | string | `testnet` or `mainnet` (see above) |
+| `contractId` | string | Filter to a specific token contract (`C...`) |
+| `fromDate`   | string | ISO 8601 inclusive lower bound on `ledgerClosedAt` |
+| `toDate`     | string | ISO 8601 inclusive upper bound on `ledgerClosedAt` |
+
+```bash
+curl "http://localhost:3000/accounts/<G-address>/summary?contractId=<C-address>"
+```
+
+```json
+{
+  "address": "<G-address>",
+  "assets": [
+    {
+      "contractId": "<C-address>",
+      "totalSent": "10000000000",
+      "totalReceived": "50000000000",
+      "net": "40000000000",
+      "displayTotalSent": "1000.0000000",
+      "displayTotalReceived": "5000.0000000",
+      "displayNet": "4000.0000000",
+      "txCount": 42,
+      "lastActivityAt": "2025-01-01T12:00:00.000Z"
+    }
+  ]
+}
+```
+
+***
+
+### `GET /accounts/:address/balance`
+
+Per-token balance for an address, **derived by summing indexed transfers**, not
+read from chain. The response says so in `derivedFromLedger` and `note`:
+history before the indexer's start ledger is missing, and an address that was
+net-negative over the indexed window can read negative.
+
+| Param     | Type   | Description |
+| --------- | ------ | ----------- |
+| `network` | string | `testnet` or `mainnet` (see above) |
+
+```bash
+curl "http://localhost:3000/accounts/<G-address>/balance?network=mainnet"
+```
+
+```json
+{
+  "address": "<G-address>",
+  "network": "mainnet",
+  "balances": [
+    { "contractId": "<C-address>", "balance": "50000000000", "displayBalance": "5000.0000000" }
+  ],
+  "derivedFromLedger": true,
+  "note": "Derived by summing indexed transfers, not read from chain. Excludes any history before the indexer's start ledger."
+}
+```
+
+Under JSON:API this route is transformed as a single `account-summary`
+resource with an empty `id`, because the transform keys on `/accounts/` and the
+balance body has no top-level `id` or `contractId`. That mismatch is tracked in
+issue #397; this documents what the code does today.
+
+***
+
+### `GET /accounts/:address/transfers`
+
+All token transfers sent or received by an address. Accepts exactly the same
+query parameters as the transfer routes above, including the OData `$filter` /
+`$select` pair and cursor pagination. Returns the same page envelope —
+`{ hasMore, nextCursor?, limit, offset, total?, transfers }` — and each row
+carries a `direction` of `incoming` or `outgoing`.
+
+```bash
+curl "http://localhost:3000/accounts/<G-address>/transfers?token=<C-address>&limit=20&includeTotal=true"
+```
+
+***
+
+### `GET /search`
+
+Prefix search across indexed accounts, token assets and contracts. The query is
+trimmed and upper-cased, then matched against the same btree indexes the list
+routes use; at most 10 hits are returned, accounts first, then assets, then
+contracts, de-duplicated by value. Cached in Redis when the deployment has it.
+
+| Param     | Type   | Description |
+| --------- | ------ | ----------- |
+| `network` | string | `testnet` or `mainnet` (see above) |
+| `q`       | string | Required. 1–80 characters; trimmed before matching |
+
+```bash
+curl "http://localhost:3000/search?q=<G-address-prefix>"
+```
+
+```json
+{
+  "query": "<G-address-prefix>",
+  "count": 1,
+  "results": [
+    { "type": "account", "value": "<G-address>", "lastActivityAt": "2025-01-01T00:00:00.000Z" }
+  ]
+}
+```
+
+***
+
+### `GET /assets/popular`
+
+Tokens ranked by transfer count or volume over a rolling window.
+
+| Param     | Type   | Description |
+| --------- | ------ | ----------- |
+| `network` | string | `testnet` or `mainnet` (see above) |
+| `window`  | string | `1h`, `24h` or `7d` (default `24h`) |
+| `by`      | string | `transfers` or `volume` (default `transfers`) |
+| `limit`   | int    | Page size, 1–100 (default 20) |
+| `offset`  | int    | Pagination offset (default 0) |
+
+```bash
+curl "http://localhost:3000/assets/popular?window=7d&by=volume&limit=10"
+```
+
+```json
+{
+  "window": "7d",
+  "by": "volume",
+  "limit": 10,
+  "offset": 0,
+  "total": 1,
+  "assets": [
+    { "contractId": "<C-address>", "transferCount": 42, "volume": "10000000000", "displayVolume": "1000.0000000" }
+  ]
+}
+```
+
+***
+
+### `GET /nfts/transfers`
+
+CAP-46 NFT transfer events. `includeTotal` behaves as it does on the fungible
+transfer routes: it is off by default and costs a full COUNT when asked for.
+
+| Param          | Type   | Description |
+| -------------- | ------ | ----------- |
+| `network`      | string | `testnet` or `mainnet` (see above) |
+| `contract`     | string | Filter to a specific NFT contract (`C...`) |
+| `token_id`     | string | Filter to a specific token identifier |
+| `address`      | string | Filter to transfers where the sender or recipient is this address |
+| `fromLedger`   | int    | Inclusive lower ledger bound |
+| `toLedger`     | int    | Inclusive upper ledger bound |
+| `limit`        | int    | Page size, 1–200 (default 50) |
+| `offset`       | int    | Pagination offset (default 0) |
+| `cursor`       | string | Opaque pagination cursor; continue from `nextCursor` |
+| `includeTotal` | bool   | Also return an exact `total` (runs a COUNT) |
+| `$filter`      | string | OData filter expression |
+| `$select`      | string | Comma-separated field list to return |
+
+```bash
+curl "http://localhost:3000/nfts/transfers?contract=<C-address>&limit=10"
+```
+
+```json
+{
+  "hasMore": false,
+  "limit": 10,
+  "offset": 0,
+  "transfers": [
+    {
+      "id": 1,
+      "contractId": "<C-address>",
+      "tokenId": "<token-id>",
+      "fromAddress": "<G-address>",
+      "toAddress": "<G-address>",
+      "ledger": 5842100,
+      "ledgerClosedAt": "2025-01-01T00:00:00.000Z",
+      "txHash": "<tx-hash>",
+      "eventId": "5842100-1",
+      "createdAt": "2025-01-01T00:00:01.000Z"
+    }
+  ]
+}
+```
+
+***
+
+### `GET /nfts/owners/:contract/:token_id`
+
+The current owner of an NFT — the `toAddress` of its most recent indexed
+transfer — plus any cached metadata for the token. Answers `404` when no
+transfer for that contract and token has been indexed, so an ownerless token is
+not mistaken for one whose owner is the zero address.
+
+| Param      | Type   | Description |
+| ---------- | ------ | ----------- |
+| `contract` | path   | NFT contract address (`C...`) |
+| `token_id` | path   | Token identifier |
+| `network`  | string | `testnet` or `mainnet` (see above) |
+
+```bash
+curl "http://localhost:3000/nfts/owners/<C-address>/<token-id>"
+```
+
+```json
+{
+  "contract": "<C-address>",
+  "token_id": "<token-id>",
+  "owner": "<G-address>",
+  "metadata": { "name": "Example NFT", "tokenUri": "https://example.com/metadata/1.json" }
+}
+```
+
+***
+
+### `GET /host-fn/:contractId`
+
+Raw host-function invocation logs for a contract. Every contract event the
+indexer sees is stored here, not only SEP-41 token events, so an arbitrary
+contract's calls can be read without a custom decoder.
+
+| Param          | Type   | Description |
+| -------------- | ------ | ----------- |
+| `contractId`   | path   | Contract address (`C...`) |
+| `network`      | string | `testnet` or `mainnet` (see above) |
+| `functionName` | string | Filter by function name, e.g. `swap` |
+| `limit`        | int    | Page size, 1–200 (default 50) |
+| `offset`       | int    | Pagination offset (default 0) |
+
+```bash
+curl "http://localhost:3000/host-fn/<C-address>?functionName=swap&limit=20"
+```
+
+```json
+{
+  "contractId": "<C-address>",
+  "total": 1,
+  "limit": 20,
+  "offset": 0,
+  "logs": [
+    {
+      "contractId": "<C-address>",
+      "functionName": "swap",
+      "args": { "amount_in": "1000000000" },
+      "result": { "amount_out": "990000000" },
+      "gasUsed": "120000",
+      "ledger": 5842100,
+      "ledgerClosedAt": "2025-01-01T00:00:00.000Z",
+      "txHash": "<tx-hash>",
+      "eventId": "5842100-1"
+    }
+  ]
+}
+```
+
+***
+
+### Webhook subscriptions
+
+`POST /webhooks` creates a subscription. `secret` is used to sign deliveries
+with HMAC-SHA256; the response explains the `X-Wraith-Signature` format, and
+`GET` never returns the secret. `GET /webhooks` lists every subscription.
+`DELETE /webhooks/:id` removes one and cascades its delivery history.
+`GET /webhooks/:id/deliveries` reads the delivery log.
+
+**`POST /webhooks` body**
+
+| Field    | Type   | Description |
+| -------- | ------ | ----------- |
+| `url`    | string | Receiver URL; must start with `http://` or `https://` |
+| `secret` | string | Shared secret for the HMAC-SHA256 signature |
+| `filter` | object | Optional: `contract`, `from`, `to`, `min_amount` |
+| `active` | bool   | Optional; defaults to `true` |
+
+**`GET /webhooks/:id/deliveries` query**
+
+| Param    | Type   | Description |
+| -------- | ------ | ----------- |
+| `status` | string | `pending`, `success` or `failed` |
+| `limit`  | int    | Page size, 1–200 (default 50) |
+| `offset` | int    | Pagination offset (default 0) |
+
+```bash
+# create
+curl -X POST http://localhost:3000/webhooks \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/hook","secret":"<webhook-secret>","filter":{"contract":"<C-address>"}}'
+
+# list, delete, and read the delivery log
+curl http://localhost:3000/webhooks
+curl -X DELETE http://localhost:3000/webhooks/<webhook-id>
+curl "http://localhost:3000/webhooks/<webhook-id>/deliveries?status=failed&limit=20"
+```
+
+```json
+{
+  "total": 1,
+  "limit": 20,
+  "offset": 0,
+  "deliveries": [
+    {
+      "id": 1,
+      "eventId": "5842100-1",
+      "status": "failed",
+      "attempts": 3,
+      "lastStatusCode": 500,
+      "lastError": "receiver returned 500",
+      "nextRetryAt": null,
+      "deliveredAt": null,
+      "createdAt": "2025-01-01T00:00:00.000Z"
+    }
+  ]
+}
+```
+
+***
+
+### Naira rail lookups
+
+Both routes require the deployment's provider key and are mainnet only. They
+read; neither creates an order.
+
+`GET /ngn/customers/status` answers whether a customer reference is verified.
+It takes `customerRef` (required) and is rate-limited, because an unthrottled
+answer would be an oracle for whether a reference exists. The response carries
+`customerRef`, `verified`, and `status` when the provider supplies one.
+
+```bash
+curl "http://localhost:3000/ngn/customers/status?customerRef=<customer-ref>"
+```
+
+`GET /ngn/bills/data-bundles` returns the read-only data-bundle catalogue,
+optionally filtered by `provider`. It is cached for five minutes.
+
+| Param      | Type   | Description |
+| ---------- | ------ | ----------- |
+| `provider` | string | Optional; e.g. `MTN`, `AIRTEL`, `GLO` |
+
+```bash
+curl "http://localhost:3000/ngn/bills/data-bundles?provider=MTN"
+```
+
+```json
+{
+  "bundles": [
+    { "provider": "MTN", "code": "mtn-1gb-30d", "label": "1 GB / 30 days", "megabytes": 1024, "validityDays": 30, "amountNgn": 500 }
+  ]
+}
+```
+
+> The fee routes (`GET /fees`) are deliberately not described in this section;
+> issue #417 covers their documentation.
 
 ***
 
@@ -657,7 +1348,7 @@ curl "http://localhost:3000/tokens?network=mainnet"
   "tokens": [
     {
       "network": "mainnet",
-      "contractId": "CB64D3G7SM2RTH6ISYIG4P2IYYD6J2OFR6B",
+      "contractId": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
       "symbol": "USDC",
       "name": "USD Coin",
       "decimals": 7
@@ -679,11 +1370,39 @@ exports with the ledger or date bounds.
 
 ```bash
 # Everything for one address on mainnet
-curl -OJ "http://localhost:3000/transfers.csv?address=GABC123...&network=mainnet"
+curl -OJ "http://localhost:3000/transfers.csv?address=GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF&network=mainnet"
 
 # A ledger window across all addresses, as Parquet
 curl -OJ "http://localhost:3000/transfers.parquet?fromLedger=5840000&toLedger=5850000"
 ```
+
+***
+
+### `GET /candles/:bucket/:contractId`
+
+Returns OHLC candles from the existing `ohlc` aggregate tables. `bucket` is
+`1m`, `1h`, or `1d`; `contractId` is a 56-character Stellar contract address.
+Pagination uses `limit` (1–1000, default 100) and `offset` (non-negative, default 0).
+Refreshes are owned by the worker; there is no public refresh endpoint.
+
+The database must already contain working `ohlc.candles_*` tables and
+`ohlc.refresh_candles_*()` functions. They are not installed by Prisma's current
+startup path; the legacy `sql/001_ohlc_aggregates.sql` requires separate repair
+and deployment. These legacy aggregates do not separate networks, so they
+must not be used with a database containing transfers from multiple networks.
+
+The read route and scheduled refresh share one opt-in: set
+`OHLC_REFRESH_INTERVAL_MS=60000` to enable both after those database prerequisites
+are met. Unset, invalid, or `0` disables both; `SKIP_INDEXER=true` also disables
+both. They require exactly one enabled network matching `STELLAR_NETWORK`
+(default `testnet`); multi-network configurations leave the route unmounted.
+The worker stops scheduling on shutdown and skips ticks while an earlier
+refresh is still running.
+
+Run `npm run docs:openapi` with the same environment as the deployment. Without
+the opt-in, the generated specification omits the candles route. For an enabled
+single-network deployment, generate it with `OHLC_REFRESH_INTERVAL_MS=60000 npm
+run docs:openapi` (and the deployment's network settings).
 
 ***
 
@@ -693,6 +1412,7 @@ curl -OJ "http://localhost:3000/transfers.parquet?fromLedger=5840000&toLedger=58
 | -------------------------- | ------------- | --------------------------------------------------------------------------------------------- |
 | `DATABASE_URL`             | —             | Postgres connection string (required)                                                         |
 | `DIRECT_DATABASE_URL`      | —             | Direct (non-pooled) Postgres URL — required for Prisma migrations on Supabase                 |
+| `DATABASE_REPLICAS`        | *(empty)*     | Optional comma-separated Postgres URLs for read replicas.                                     |
 | `STELLAR_NETWORK`          | —             | `testnet` or `mainnet`. Default single-network mode.                                          |
 | `SOROBAN_RPC_URL_TESTNET`  | `https://soroban-testnet.stellar.org` | Explicit Soroban RPC endpoint for testnet. |
 | `SOROBAN_RPC_URL_MAINNET`  | —             | Explicit Soroban RPC endpoint for mainnet. Required to index mainnet in multi-network setups. |
@@ -702,11 +1422,14 @@ curl -OJ "http://localhost:3000/transfers.parquet?fromLedger=5840000&toLedger=58
 | `HORIZON_EVENTS_PATH`       | `/events`     | Horizon contract-events path used by the fallback source.                                      |
 | `START_LEDGER`             | *(tip)*       | Ledger to start indexing from. Leave blank to resume from DB state or start near the tip.     |
 | `POLL_INTERVAL_MS`         | `6000`        | Polling interval in ms (\~1 ledger ≈ 6 s)                                                     |
+| `OHLC_REFRESH_INTERVAL_MS` | disabled | Enables the candles read route and worker with a positive integer interval in ms (max 2147483647). Requires working single-network OHLC aggregates. Invalid, unset, `0`, or `SKIP_INDEXER=true` disables both. |
 | `CONTRACT_IDS`             | *(all)*       | Comma-separated token contract IDs to watch. Empty = watch all (very heavy on mainnet)        |
 | `EVENTS_BATCH_SIZE`        | `10000`       | Max events per RPC call (Stellar RPC hard-cap is 10 000)                                      |
 | `RETENTION_DAYS`           | `30`          | Delete transfers older than N days (keeps DB within free-tier limits)                         |
+| `BACKFILL_BATCH_SIZE`      | `5000`        | Rows per keyset page when running `npm run backfill:summaries`                                |
 | `NETWORKS`                 | *(`STELLAR_NETWORK`)* | Comma-separated networks to index in one process, e.g. `testnet,mainnet`. Also the set the API's `?network=` selector accepts. |
 | `PORT`                     | `3000`        | REST API port                                                                                 |
+| `CORS_ALLOWED_ORIGINS`    | *(empty)*     | Comma-separated origins allowed to call the restricted surfaces (offramp orders, naira rails, webhook subscriptions, `/metrics`, and any unclassified write). Empty = no browser origin may call them; requests with no `Origin` header are always served. See [CORS](#cors). |
 | `EXPORT_MAX_ROWS`          | `50000`       | Default row cap for `/transfers.csv` and `/transfers.parquet`. Clamped to 500 000; a caller may ask for less with `?maxRows=`. |
 
 ### RPC URL Resolution
@@ -734,6 +1457,43 @@ If `HORIZON_URL` is set, the indexer checks the RPC source first and switches to
 
 > **Important:** Stellar RPC retains \~7 days of event history. For longer historical coverage, use [Galexie](https://developers.stellar.org/docs/data/indexers) + the [Token Transfer Processor](https://developers.stellar.org/docs/data/indexers/build-your-own/processors/token-transfer-processor).
 
+### Database Read Replicas
+
+Wraith supports distributing database read load across read replicas configured via `DATABASE_REPLICAS` (a comma-separated list of Postgres connection URLs).
+
+#### What Replicas Are Used For
+Replicas offload high-volume read traffic from the primary database for append-only, high-throughput indexed data where slight replication lag (eventual consistency) is acceptable:
+- **Token Transfers** (`TokenTransfer`)
+- **NFT Transfers** (`NftTransfer`)
+- **Host Function Logs** (`HostFnLog`)
+- **LP-Share Transfers** (`LpShareTransfer`)
+- **Account Summaries** (`AccountSummary`)
+
+#### What Replicas Are NEVER Used For
+Any table requiring read-after-write consistency or transactional integrity **never** routes reads to a replica; these queries always execute directly on the primary:
+- **Order Processing & Balances:** `OfframpOrder`, `NgnOrder`, `FeePolicy`, `FeeQuote`, `MoneyFailure` (ensures order creation, deduplication, and retry lookups immediately observe recent writes).
+- **Indexer State & Cursors:** `IndexerState`, `IndexerCheckpoint`, `RetentionJobRun`, `ContractTombstone`, `BackfillCursor` (prevents indexer startup loops from re-processing finished ledgers due to stale cursor reads).
+- **Metadata Caches:** `TokenMetadata`, `NftMetadata` (prevents redundant RPC fetches and cache thrashing following an initial cache miss write).
+- **Webhooks:** `WebhookSubscription`, `WebhookDelivery`.
+- **Discord Authentication & Proofs:** `DiscordMember`, `DiscordLinkCode`, `DiscordGithubRequest`.
+- **Raw SQL Queries (`$queryRaw`, `$executeRaw`) & Interactive Transactions (`$transaction`):** Always bypass replicas and execute on the primary.
+
+#### Forcing the Primary for a Read
+Callers can force a read to execute on the primary database for a specific operation:
+1. **Via `prisma.$primary`:** `await prisma.$primary.tokenTransfer.findMany(...)`
+2. **Via `withPrimary`:** `await withPrimary(async () => prisma.tokenTransfer.findMany(...))`
+3. **Via query args:** `await prisma.tokenTransfer.findMany({ where: { ... }, forcePrimary: true })`
+
+#### Health Checks and Failover
+- Replicas are probed every 10 seconds (or configured interval) using `SELECT 1`.
+- When a read on a replica fails with a **connection or infrastructure error**, that replica is immediately marked unhealthy and skipped on subsequent queries without waiting for the health check timer. The query transparently falls back to the primary.
+- Errors that are the **query's own fault** (e.g. invalid arguments, validation errors, schema constraint violations) do **not** trigger primary fallback and do not mark the replica unhealthy.
+
+#### Metrics
+Read routing and failovers are tracked in Prometheus metrics:
+- `db_reads_total{target="primary|replica"}`: Read queries executed against the primary vs. replicas.
+- `db_read_fallbacks_total`: Total number of queries that fell back from a replica to the primary after a connection error.
+
 ***
 
 ## JSON:API Content Negotiation
@@ -754,13 +1514,13 @@ Responses are transformed to the JSON:API document structure:
 
 ```bash
 # Request with JSON:API Accept header
-curl -H "Accept: application/vnd.api+json" http://localhost:3000/transfers/address/GABC123...
+curl -H "Accept: application/vnd.api+json" http://localhost:3000/transfers/address/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
 
 # Response
 {
   "data": [
     {
-      "id": "evt-001",
+      "id": "integration-001",
       "type": "transfer",
       "attributes": {
         "contractId": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
@@ -768,9 +1528,9 @@ curl -H "Accept: application/vnd.api+json" http://localhost:3000/transfers/addre
         "fromAddress": "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBWWHF",
         "toAddress": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
         "amount": "10000000",
-        "ledger": 1001,
+        "ledger": 2001,
         "ledgerClosedAt": "2025-01-01T00:00:00.000Z",
-        "txHash": "aaaa1111",
+        "txHash": "tx-incoming-a-1",
         "displayAmount": "1.0000000"
       }
     }
@@ -786,7 +1546,7 @@ curl -H "Accept: application/vnd.api+json" http://localhost:3000/transfers/addre
 ### Example: Summary in JSON:API Format
 
 ```bash
-curl -H "Accept: application/vnd.api+json" http://localhost:3000/summary/GABC123...
+curl -H "Accept: application/vnd.api+json" http://localhost:3000/summary/GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
 
 {
   "data": [
@@ -795,9 +1555,9 @@ curl -H "Accept: application/vnd.api+json" http://localhost:3000/summary/GABC123
       "type": "token-summary",
       "attributes": {
         "contractId": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
-        "totalReceived": "110000000",
-        "totalSent": "170000000",
-        "netFlow": "-60000000",
+        "totalReceived": "35000000",
+        "totalSent": "5000000",
+        "netFlow": "30000000",
         "txCount": 3
       }
     }
@@ -819,7 +1579,7 @@ curl -H "Accept: application/vnd.api+json" http://localhost:3000/summary/GABC123
 | `GET /transfers/tx/:txHash` | `transfer` |
 | `GET /summary/:address` | `token-summary` |
 | `GET /accounts/:address/summary` | `account-summary` |
-| `GET /accounts/:address/balance` | `account-balance` |
+| `GET /accounts/:address/balance` | `account-summary` |
 | `GET /accounts/:address/transfers` | `transfer` |
 | `GET /assets/popular` | `popular-asset` |
 | `GET /nfts/transfers` | `nft-transfer` |
@@ -828,24 +1588,36 @@ curl -H "Accept: application/vnd.api+json" http://localhost:3000/summary/GABC123
 | `GET /healthz` | `health` |
 | `GET /readyz` | `readiness` |
 
+`GET /accounts/:address/balance` is transformed as a single `account-summary`
+resource, even though its body is a balance list rather than a summary. That is
+what `determineResourceType` in `src/middleware/jsonapi.ts` does today: it
+matches any path containing `/accounts/` as `account-summary`, and the balance
+body has no top-level `id` or `contractId`, so the JSON:API resource `id` is an
+empty string. Open issue #397 tracks the mismatch; this section documents the
+current behaviour rather than changing it.
+
 `GET /metrics` is not a JSON:API resource — it serves Prometheus text format.
 
-The routes below are live but outside the JSON:API surface — no resource
-type, no `data` envelope:
+The routes below are live but have no dedicated JSON:API resource type (the
+transform falls back to `generic` for bodies that are JSON, and the download
+routes do not go through it at all):
 
 | Endpoint | Notes |
 |----------|-------|
+| `GET /stealth/announcements` | Stealth payment announcement feed filterable by ledger range and 1-byte view tag; see [docs/STEALTH_SCANNING.md](docs/STEALTH_SCANNING.md) |
 | `GET /tokens` | Cached token metadata for the selected network |
 | `GET /transfers.csv` | Full-set CSV export (no pagination) |
 | `GET /transfers.parquet` | Full-set Parquet export (no pagination) |
-| `GET /accounts/:address/balance` | Derived balances, not on-chain reads |
 
-Internal routes — not part of the public data API, and marked `deprecated: true`
-with a rationale in `openapi.json`:
+Internal routes — not part of the public data API, and marked `x-internal: true`
+with a rationale in `openapi.json`. They are deliberately **not** `deprecated`:
+that flag tells generators and readers the endpoint is being withdrawn, and
+these routes are live and called by the wallet today.
 
 | Endpoint | Notes |
 |----------|-------|
 | `POST /webhooks/linq` | Signature-verified payout provider callback |
+| `GET /offramp/availability` | Wallet-only cash-out availability gate (no provider call) |
 | `GET /offramp/rate` | Wallet-only cash-out surface (server-side provider API) |
 | `POST /offramp/verify-bank` | Wallet-only cash-out surface (server-side provider API) |
 | `GET /offramp/trustline` | Wallet-only cash-out surface (server-side provider API) |
@@ -901,16 +1673,16 @@ Retrieve transfer histories (transfers, mints, burns, clawbacks) for any Stellar
 
 ```bash
 # Get all transfers for a specific account (pretty ASCII table by default)
-npx @veil/wraith-cli transfers --account GABCDEFGHIJKLMNOPQRSTUVWXYZ
+npx @veil/wraith-cli transfers --account GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
 
 # Filter transfers to a specific token contract
-npx @veil/wraith-cli transfers --account GABCDEFGHIJKLMNOPQRSTUVWXYZ --contract CB64D3G7SM2RTH6ISYIG4P2IYYD6J2OFR6B
+npx @veil/wraith-cli transfers --account GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF --contract CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM
 
 # Retrieve only incoming transfers with custom pagination and limit
-npx @veil/wraith-cli transfers --account GABCDEFGHIJKLMNOPQRSTUVWXYZ --direction incoming --limit 10 --offset 0
+npx @veil/wraith-cli transfers --account GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF --direction incoming --limit 10 --offset 0
 
 # Emit parseable JSON for scripts or piping
-npx @veil/wraith-cli transfers --account GABCDEFGHIJKLMNOPQRSTUVWXYZ --json
+npx @veil/wraith-cli transfers --account GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF --json
 ```
 
 #### 2. Account summaries
@@ -918,13 +1690,13 @@ Get a grouped summary of token balances, incoming/outgoing flows, and transactio
 
 ```bash
 # View aggregate token statistics for an address
-npx @veil/wraith-cli summary GABCDEFGHIJKLMNOPQRSTUVWXYZ
+npx @veil/wraith-cli summary GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
 
 # Narrow down the summary to a specific timeframe
-npx @veil/wraith-cli summary GABCDEFGHIJKLMNOPQRSTUVWXYZ --from-date 2025-01-01T00:00:00Z --to-date 2025-01-31T23:59:59Z
+npx @veil/wraith-cli summary GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF --from-date 2025-01-01T00:00:00Z --to-date 2025-01-31T23:59:59Z
 
 # Get raw JSON output
-npx @veil/wraith-cli summary GABCDEFGHIJKLMNOPQRSTUVWXYZ --json
+npx @veil/wraith-cli summary GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF --json
 ```
 
 #### 3. Live watch (Streaming)
@@ -932,13 +1704,13 @@ Establish a real-time WebSocket connection to stream new transfers as soon as th
 
 ```bash
 # Stream all incoming/outgoing transfers for a specific address in real time
-npx @veil/wraith-cli watch GABCDEFGHIJKLMNOPQRSTUVWXYZ
+npx @veil/wraith-cli watch GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
 
 # Stream live events filtered by a specific token contract
-npx @veil/wraith-cli watch GABCDEFGHIJKLMNOPQRSTUVWXYZ --contract CB64D3G7SM2RTH6ISYIG4P2IYYD6J2OFR6B
+npx @veil/wraith-cli watch GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF --contract CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM
 
 # Output live streams as a sequence of raw JSON lines (perfect for logging/scripting)
-npx @veil/wraith-cli watch GABCDEFGHIJKLMNOPQRSTUVWXYZ --json
+npx @veil/wraith-cli watch GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF --json
 ```
 
 #### 4. Webhook Management

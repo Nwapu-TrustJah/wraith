@@ -109,6 +109,30 @@ model HostFnLog {
   @@schema("wraith")
 }
 
+// ─── Stealth Announcements ───────────────────────────────────────────────────
+// Announcements emitted by stealth-announcer contracts (#1320).
+// Filterable by network, viewTag, and ledger range without revealing receiver keys.
+model StealthAnnouncement {
+  id                 Int      @id @default(autoincrement())
+  network            String   @default("testnet")
+  contractId         String
+  ledger             Int
+  ledgerClosedAt     DateTime
+  txHash             String
+  eventId            String
+  version            Int      @default(1)
+  viewTag            Int
+  ephemeralPublicKey String
+  sealedNote         String
+  createdAt          DateTime @default(now())
+
+  @@unique([network, eventId])
+  @@index([network, ledger])
+  @@index([network, viewTag])
+  @@index([network, viewTag, ledger])
+  @@schema("wraith")
+}
+
 // ─── NFT Transfers ────────────────────────────────────────────────────────────
 model NftTransfer {
   id             Int      @id @default(autoincrement())
@@ -398,6 +422,12 @@ model OfframpOrder {
   idempotencyKey  String
   // Which wallet placed it, so a user can be shown their own orders.
   walletAddress   String
+  // Keyed hash (HMAC-SHA256) of what the idempotencyKey was used to request: the
+  // amounts, bank account, bank code, account name, refund address and wallet. A
+  // replay is only a replay when it hashes the same. Keyed rather than a bare
+  // hash because an account number has too few digits to survive one. Null on
+  // rows written before this existed; those are checked on amount alone.
+  requestHash     String?
 
   chain             String  @default("stellar")
   coin              String  @default("usdc")
@@ -418,6 +448,14 @@ model OfframpOrder {
   settledNGN        String?
   depositTxHash     String?
 
+  // Reconciliation sweep bookkeeping. A webhook is a push we might never get,
+  // so a periodic job asks Linq and writes through the same reconciliation
+  // path. Attempts are persisted so a provider outage cannot retry an
+  // unresolvable order forever.
+  reconciliationAttempts Int       @default(0)
+  lastReconciledAt       DateTime?
+  needsHuman             Boolean   @default(false)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -428,6 +466,7 @@ model OfframpOrder {
   @@unique([network, idempotencyKey])
   @@index([network, walletAddress])
   @@index([network, status])
+  @@index([needsHuman, reconciliationAttempts, createdAt], map: "OfframpOrder_reconciliation_idx")
   @@schema("wraith")
 }
 
@@ -488,11 +527,219 @@ model NgnOrder {
   settledNGN        String?
   txHash            String?
 
+  /// Reconciliation sweep bookkeeping, shared with the offramp. The periodic
+  /// job asks Linq when a webhook never arrived; after enough unresolved or
+  /// failed attempts the order is flagged for a human instead of polled again.
+  reconciliationAttempts Int       @default(0)
+  lastReconciledAt       DateTime?
+  needsHuman             Boolean   @default(false)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@unique([network, orderId])
   @@index([network, status])
+  @@index([needsHuman, reconciliationAttempts, createdAt], map: "NgnOrder_reconciliation_idx")
+  @@schema("wraith")
+}
+
+// ─── Platform fee ledger ─────────────────────────────────────────────────────
+
+/// One fee policy for one asset, as `GET /fees` applied it.
+///
+/// Keyed by a hash of the policy itself, so the same configuration is the same
+/// row however many quotes it prices, and any change — a new percent, floor,
+/// cap, flat amount or destination — is a new row with its own `firstSeenAt`.
+/// That is what lets a fee be explained after the fact: every `FeeQuote` names
+/// the policy that produced it, and this table says when that policy appeared.
+model FeePolicy {
+  /// sha256 of the canonical policy JSON, hex, first 32 characters.
+  id          String   @id
+  /// `{ mode, assetCode, assetIssuer, destination, percent, min, max, amount }`
+  /// — everything that decides a fee, and nothing about who asked.
+  policy      Json
+  firstSeenAt DateTime @default(now())
+
+  @@schema("wraith")
+}
+
+/// One fee quoted by `GET /fees`, per asset.
+///
+/// **Nothing here identifies a person.** No IP, no user agent, no sender
+/// address — the request carries none, and none is taken. The only address
+/// is the fee destination, held inside the policy, which `/fees` publishes to
+/// anyone who asks. The amount and the time are what a quote *is*; neither
+/// names who wanted it.
+model FeeQuote {
+  id            Int      @id @default(autoincrement())
+  network       String
+  assetCode     String
+  /// Null for native XLM.
+  assetIssuer   String?
+  /// The amount priced against, in whole units of the asset. Null when the
+  /// client sent none — an old client, which is told the floor.
+  quotedAgainst String?
+  /// What the client was told to charge.
+  fee           Decimal  @db.Decimal(38, 7)
+  /// Which rule decided the fee: percent | floor | cap | flat | no_amount.
+  basis         String
+  /// The fee as a percentage of `quotedAgainst`. Null without an amount.
+  feePercent    Decimal? @db.Decimal(20, 7)
+  /// The fee exceeded VEIL_FEE_ALARM_PERCENT of the amount.
+  alarm         Boolean  @default(false)
+  policyId      String
+  quotedAt      DateTime @default(now())
+
+  @@index([network, quotedAt])
+  @@index([network, alarm, quotedAt])
+  @@schema("wraith")
+}
+
+// ─── Money Failures ──────────────────────────────────────────────────────────
+// A durable record of every money-affecting failure: an offramp order that
+// ended failed (the naira payout did not complete), an onramp or bill order
+// that failed after the user paid, or a webhook event asserting money moved
+// that reconciliation gave up on.
+//
+// Deliberately separate from ordinary request errors. A 400 for a malformed
+// bank code is not an incident — nothing moved — and must never land here.
+// This table exists so "what broke today" is answerable by an operator
+// without a log search and without database access (GET /ops/failures).
+//
+// What is deliberately NOT stored: bank details, amounts, wallet addresses,
+// customer references — and never a NIN. The row names the rail, the order
+// and what failed; anything more is personal data this surface does not need.
+model MoneyFailure {
+  id      Int    @id @default(autoincrement())
+  network String @default("testnet")
+
+  // Which rail failed: "offramp" | "onramp" | "bill" | "unknown" (a webhook
+  // event that could not be applied, before any order was identified). A
+  // finite set — it is a metrics label as well as a column.
+  rail String
+  // What kind of failure: "payout_rejected" (offramp order ended failed),
+  // "order_failed" (onramp/bill order ended failed), "reconcile_failed"
+  // (webhook reconciliation gave up). Also a finite set, and also a metrics
+  // label — see moneyFailuresTotal in src/metrics.ts.
+  kind String
+  // The provider's order id. Null only for a failure observed before any
+  // order was identified.
+  orderId String?
+  // Our client-facing order id, when the failure is about an offramp order we
+  // minted one for — an operator can hand it to a support thread without
+  // learning the provider's id vocabulary.
+  publicId String?
+  // The provider's status string or error code, when one came with the
+  // failure. Their vocabulary, stored verbatim like OfframpOrder.status —
+  // never a raw provider message, which is unbounded prose.
+  providerCode String?
+  // What failed, in operator-facing words. Fixed strings written by us or the
+  // provider's own status vocabulary; never personal data.
+  message String
+  // How many times this failure has been observed. A webhook redelivery and a
+  // status poll describing the same failed order increment this rather than
+  // adding a second row: one failed payout is one incident.
+  occurrences Int @default(1)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // One row per (network, kind, order). The webhook path and the status-poll
+  // fallback both describe the same failure, and three rows for one failed
+  // payout is three times the alarm and none of the clarity.
+  @@unique([network, kind, orderId])
+  // "Recent failures", newest first — the only access path.
+  @@index([network, createdAt])
+  @@schema("wraith")
+}
+
+// ─── Discord roles ────────────────────────────────────────────────────────────
+// The Veil Discord bot (src/discord). One row per Discord member who has
+// proved a wallet is theirs or connected GitHub.
+//
+// This table is the only place a Discord account and a wallet address are
+// written down together, and no route returns it. Addresses are public and so
+// are Discord names; the pairing is not, and it is what an attacker would want
+// to pick out who holds what.
+model DiscordMember {
+  // Discord's id for the member (a snowflake). Not their name, which changes.
+  discordUserId String @id
+  network       String @default("mainnet")
+
+  // The smart wallet (C…) and spending account (G…) the member proved with a
+  // signature. Unique: a wallet proved by a second Discord account moves to
+  // it, so one wallet can never hand its roles to two people.
+  wallet   String?   @unique
+  spending String?   @unique
+  linkedAt DateTime?
+
+  // Names the app said the member holds. Each is re-checked against the
+  // registry before it counts; this is a list of things to ask about.
+  names String[] @default([])
+
+  // GitHub's numeric id (logins can be renamed and re-registered) and the
+  // login it had when connected, which is what the merged-PR search needs.
+  githubId    String? @unique
+  githubLogin String?
+
+  // The wallet's nonce at earlier checks, as [{ "at": ISO time, "nonce": n }],
+  // so activity over thirty days is a difference between two readings.
+  nonceHistory Json?
+  // When the spending account first acted. Looked up once; it cannot change.
+  firstSeenAt  DateTime?
+
+  // The last check *attempt*, successful or not, so a member whose check
+  // throws goes to the back of the queue instead of the front. `checkedAt`
+  // stays "when the facts were last read successfully"; the recheck job
+  // orders by this one.
+  lastAttemptAt DateTime?
+  // Checks in a row that threw, and in a row that found the member gone. Each
+  // buys a longer wait before the next attempt (see `recheckDelayMs`), so a
+  // member who keeps failing or has left cannot occupy every run.
+  failedAttempts Int @default(0)
+  absentChecks   Int @default(0)
+
+  checkedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  // The recheck job walks members oldest-attempted first.
+  @@index([lastAttemptAt])
+  @@index([checkedAt])
+  @@schema("wraith")
+}
+
+// A short code that ties one signing request to the Discord member who asked
+// for it. Ten minutes, one use.
+model DiscordLinkCode {
+  code            String    @id
+  discordUserId   String
+  // Shown in the app before the member approves, so they can see whose
+  // Discord account the wallet is about to be linked to.
+  discordUsername String
+  expiresAt       DateTime
+  usedAt          DateTime?
+  // Failed proofs against this code. A code that keeps failing is retired.
+  attempts        Int       @default(0)
+  // Discord's token for the private message that showed this code, so that
+  // message can be changed to "linked" when the proof arrives. Discord stops
+  // honouring it after fifteen minutes, and it is cleared once used.
+  interactionToken String?
+  createdAt       DateTime  @default(now())
+
+  @@index([discordUserId])
+  @@index([expiresAt])
+  @@schema("wraith")
+}
+
+// A GitHub device-flow request waiting for the member to approve it on
+// github.com. Holds GitHub's device code only until then; never a token.
+model DiscordGithubRequest {
+  discordUserId String   @id
+  deviceCode    String
+  expiresAt     DateTime
+  createdAt     DateTime @default(now())
+
   @@schema("wraith")
 }
 

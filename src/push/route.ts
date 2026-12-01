@@ -1,54 +1,25 @@
 import { Router, Request, Response, NextFunction } from "express";
-import { timingSafeEqual } from "crypto";
 import { prisma } from "../db";
-import { createHash } from "crypto";
-import { ExpoPushMessage, ExpoPushTicket } from "./types";
+import { ExpoPushMessage } from "./types";
 import { ExpoClient } from "./expoClient";
 import { chunkMessages } from "./rateLimiter";
 import { checkBatchSize } from "./rateLimiter";
 import { sendBatch } from "./index";
 import { listTickets } from "./store";
+import { requestNetwork } from "../middleware/network";
 import { z } from "zod";
 import type { Network } from "../network";
 
-const OPS_TOKEN_HEADER = "authorization";
-const OPS_TOKEN_PROGRAM = /^Bearer +(\S+)$/i;
-
-/** Same auth shape as other OPS endpoints: an OPS_TOKEN env var, compared in
- * constant time with a length guard so a missing/empty token cannot leak timing. */
-export function requireOpsToken(req: Request, res: Response, next: NextFunction): void {
-  const header = req.headers[OPS_TOKEN_HEADER];
-  if (typeof header !== "string") {
-    res.status(401).json({ error: "missing authorization header" });
-    return;
-  }
-  const match = OPS_TOKEN_PROGRAM.exec(header.trim());
-  if (!match) {
-    res.status(401).json({ error: "malformed authorization header" });
-    return;
-  }
-  const presented = match[1];
-
-  const expected = process.env.OPS_TOKEN;
-  if (expected === undefined || expected === "") {
-    res.status(500).json({ error: "ops token not configured" });
-    return;
-  }
-
-  if (presented.length !== expected.length) {
-    res.status(401).json({ error: "unauthorized" });
-    return;
-  }
-
-  const ok = timingSafeEqual(Buffer.from(expected, "utf8"), Buffer.from(presented, "utf8"));
-  if (!ok) {
-    res.status(401).json({ error: "unauthorized" });
-    return;
-  }
-
-  next();
-}
-
+/**
+ * The push admin surface.
+ *
+ * Mounted by `createOpsRouter` (src/api/ops.ts) as `/ops/push`, behind the ops
+ * router's own `OPS_TOKEN` gate. Authentication is deliberately *not* repeated
+ * here: one gate guards the operator surface, and a second copy of the
+ * constant-time comparison would be one more place for it to drift. This
+ * router is never mounted with `cors()` — /ops is an operator surface, not a
+ * browser API.
+ */
 export const pushMessageSchema = z.object({
   to: z.string().trim().min(1),
   title: z.string().optional(),
@@ -77,7 +48,6 @@ export function createPushRouter(): Router {
    */
   router.post(
     "/",
-    requireOpsToken,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const input = req.body;
@@ -135,11 +105,10 @@ export function createPushRouter(): Router {
    *   { tickets: [...], limit, offset }
    *
    * Note: this route is *not* cors()-mounted. OPS routes are admin-only and
-   * reached through the OPS_TOKEN gate only.
+   * reached through the ops router's OPS_TOKEN gate only.
    */
   router.get(
     "/tickets",
-    requireOpsToken,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const limit = Math.min(
@@ -148,8 +117,8 @@ export function createPushRouter(): Router {
         );
         const offset = parseInt(String(req.query.offset ?? "0"), 10) || 0;
 
-        const net = req.network ?? "testnet";
-        const tickets = await listTickets(net as Network, limit, offset);
+        const net = requestNetwork(req);
+        const tickets = await listTickets(net, limit, offset);
         res.json({ tickets, limit, offset });
       } catch (err) {
         next(err);
@@ -165,7 +134,6 @@ export function createPushRouter(): Router {
    */
   router.delete(
     "/tokens/:tokenHash",
-    requireOpsToken,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const { tokenHash } = req.params;

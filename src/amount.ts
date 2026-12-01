@@ -1,4 +1,9 @@
-const DEFAULT_TOKEN_DECIMALS = 7;
+/**
+ * Note: Naira / NGN amount validation and webhook scale cross-checks live in
+ * `src/linq/webhook.ts` (isPlausibleNgn, crossCheckAmountNgn).
+ */
+
+export const DEFAULT_TOKEN_DECIMALS = 7;
 
 export function toDisplayAmount(
   amount: string,

@@ -1,7 +1,8 @@
 import { describe, it, expect, jest, beforeEach, afterEach } from "@jest/globals";
 import express from "express";
 import request from "supertest";
-import { createPushRouter, requireOpsToken, pushMessageSchema } from "../../push/route";
+import { createPushRouter, pushMessageSchema } from "../../push/route";
+import { createOpsRouter } from "../../api/ops";
 
 // Mock DB for route tests.
 jest.mock("../../db", () => ({
@@ -32,75 +33,76 @@ const { sendBatch: mockSendBatch } = require("../../push/index");
 
 import type { SendResult } from "../../push/index";
 
-describe("requireOpsToken", () => {
-  const makeReq = (headers: Record<string, string | undefined> = {}) => ({
-    headers,
-  } as unknown as express.Request);
-
-  const makeRes = () => {
-    const res: express.Response = {
-      status: jest.fn((code: number) => res),
-      json: jest.fn((body: unknown) => res),
-    } as unknown as express.Response;
-    return res;
-  };
-
-  const next = jest.fn() as unknown as express.NextFunction;
+describe("ops token gate (POST /ops/push through createOpsRouter)", () => {
+  let app: express.Application;
 
   beforeEach(() => {
-    jest.clearAllMocks();
     process.env.OPS_TOKEN = "test-token-123";
+    jest.clearAllMocks();
+    app = express();
+    app.use(express.json());
+    app.use("/ops", createOpsRouter());
   });
 
   afterEach(() => {
     delete process.env.OPS_TOKEN;
   });
 
-  it("calls next when the token matches", () => {
-    requireOpsToken(makeReq({ authorization: "Bearer test-token-123" }), makeRes(), next);
-    expect(next).toHaveBeenCalled();
-    expect(makeRes().status).not.toHaveBeenCalled();
+  it("accepts the matching token", async () => {
+    const res = await request(app)
+      .post("/ops/push")
+      .set("Authorization", "Bearer test-token-123")
+      .send({ to: "ExponentPushToken[abc]" });
+    expect(res.status).toBe(202);
   });
 
-  it("rejects when the authorization header is missing", () => {
-    const res = makeRes();
-    requireOpsToken(makeReq({}), res, next);
-    expect(res.status).toHaveBeenCalledWith(401);
-    expect(res.json).toHaveBeenCalledWith({ error: "missing authorization header" });
-    expect(next).not.toHaveBeenCalled();
+  it("rejects when the authorization header is missing", async () => {
+    const res = await request(app).post("/ops/push").send({ to: "ExponentPushToken[abc]" });
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe("unauthorized");
+    expect(res.headers["www-authenticate"]).toBe("Bearer");
+    expect(mockSendBatch).not.toHaveBeenCalled();
   });
 
-  it("rejects when the header is malformed", () => {
-    const res = makeRes();
-    requireOpsToken(makeReq({ authorization: "Basic abc" }), res, next);
-    expect(res.status).toHaveBeenCalledWith(401);
-    expect(res.json).toHaveBeenCalledWith({ error: "malformed authorization header" });
+  it("rejects a malformed authorization header", async () => {
+    const res = await request(app)
+      .post("/ops/push")
+      .set("Authorization", "Basic abc")
+      .send({ to: "ExponentPushToken[abc]" });
+    expect(res.status).toBe(401);
+    expect(mockSendBatch).not.toHaveBeenCalled();
   });
 
-  it("rejects with 500 when OPS_TOKEN is not configured", () => {
+  it("answers 503 when OPS_TOKEN is not configured", async () => {
     delete process.env.OPS_TOKEN;
-    const res = makeRes();
-    requireOpsToken(makeReq({ authorization: "Bearer anything" }), res, next);
-    expect(res.status).toHaveBeenCalledWith(500);
-    expect(res.json).toHaveBeenCalledWith({ error: "ops token not configured" });
+    const res = await request(app)
+      .post("/ops/push")
+      .set("Authorization", "Bearer anything")
+      .send({ to: "ExponentPushToken[abc]" });
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe("not_configured");
+    expect(mockSendBatch).not.toHaveBeenCalled();
   });
 
-  it("rejects with 401 when the token length differs (timing-safe)", () => {
-    const res = makeRes();
-    requireOpsToken(makeReq({ authorization: "Bearer wrong-length" }), res, next);
-    expect(res.status).toHaveBeenCalledWith(401);
-    expect(res.json).toHaveBeenCalledWith({ error: "unauthorized" });
-    expect(next).not.toHaveBeenCalled();
+  it("rejects a token of a different length (length guard before timingSafeEqual)", async () => {
+    const res = await request(app)
+      .post("/ops/push")
+      .set("Authorization", "Bearer wrong-length")
+      .send({ to: "ExponentPushToken[abc]" });
+    expect(res.status).toBe(401);
+    expect(mockSendBatch).not.toHaveBeenCalled();
   });
 
-  it("rejects with 401 when the token does not match", () => {
-    const res = makeRes();
-    requireOpsToken(makeReq({ authorization: "Bearer wrong-token" }), res, next);
-    expect(res.status).toHaveBeenCalledWith(401);
-    expect(res.json).toHaveBeenCalledWith({ error: "unauthorized" });
-    expect(next).not.toHaveBeenCalled();
+  it("rejects a same-length but wrong token", async () => {
+    const res = await request(app)
+      .post("/ops/push")
+      .set("Authorization", "Bearer wrong-token-12")
+      .send({ to: "ExponentPushToken[abc]" });
+    expect(res.status).toBe(401);
+    expect(mockSendBatch).not.toHaveBeenCalled();
   });
 });
+
 
 describe("pushMessageSchema", () => {
   it("accepts a valid message", () => {
@@ -162,7 +164,7 @@ describe("createPushRouter (HTTP)", () => {
     ]);
     app = express();
     app.use(express.json());
-    app.use("/ops/push", requireOpsToken, createPushRouter());
+    app.use("/ops", createOpsRouter());
   });
 
   afterEach(() => {

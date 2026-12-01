@@ -33,7 +33,7 @@ router is gated by default rather than by the author remembering.
 
 ```
 GET /ngn/onramp/rate          (x-network: testnet)
-→ 400  "…only available on mainnet"
+→ 400  { "error": "…only available on mainnet", "code": "mainnet_only" }
 ```
 
 Nothing reaches Linq. `networkMiddleware` also refuses a network the deployment
@@ -45,7 +45,7 @@ all.
 Without `LINQ_API_KEY`, `/ngn` returns **`503`**, not `500`:
 
 ```json
-{ "error": "Naira rails are not configured on this deployment" }
+{ "error": "Naira rails are not configured on this deployment", "code": "not_configured" }
 ```
 
 That is what a client gating a CTA needs to hear, and it is true of any build
@@ -64,15 +64,76 @@ screen made this exact mistake once.
 
 ### Errors
 
-Linq's own message names the real problem — an unverified customer, an unsupported
-coin — far better than anything we would invent, so it is passed through.
+**Every failure on `/ngn` and `/offramp` answers one shape** (#287):
 
-| Linq status | We return |
+```json
+{ "error": "human prose", "code": "stable_machine_readable_code" }
+```
+
+- **`code` is the machine-readable half.** snake_case, never renamed — installed
+  APKs already branch on `coin_not_available` and `rate_out_of_date`, so an
+  existing code keeps its value forever. This is the field to switch on.
+- **`error` is prose for a person.** It changes when the provider rewords an
+  error; never match on it. On `/offramp` the provider's name is scrubbed out
+  of it before it is sent.
+- **Nothing else rides along.** Bodies are written field by field, so a stack,
+  a connection string or a key cannot reach a response. The one exception is
+  `retryAfterSeconds`, present only beside a provider `429` — and the offramp's
+  trustline refusal, which also carries `valid: false, trustsUSDC: false` for
+  the screen that asked.
+
+Linq's own message still reaches the client — their 400s name the real problem
+(an unverified customer, an unsupported coin) far better than anything we would
+invent — but always behind a `code` the client can switch on.
+
+#### The codes
+
+Wraith-assigned codes (the closed set; see `RAIL_ERROR_CODES` in
+`src/api/errors.ts`):
+
+| `code` | Meaning |
 | --- | --- |
-| 4xx | the same status, with Linq's message |
-| 5xx | `502` — the caller did nothing wrong |
-| timeout | `504` |
-| unreachable | `502` |
+| `not_configured` | This deployment has no `LINQ_API_KEY`; the rail is off (503). |
+| `invalid_request` | A required field is missing or malformed (400). |
+| `invalid_coin` | `coin` is present but not one this rail prices (400). |
+| `invalid_address` | Not a classic `G…` account Linq can pay to (400). |
+| `invalid_network` | `?network=` names no known network (400). |
+| `network_not_enabled` | A real network this deployment does not serve (400). |
+| `mainnet_only` | The rails refuse to move money on testnet — Linq has no sandbox (400). |
+| `veil_rate_limited` | **Our** rate limiter refused the request (429). |
+| `rate_limited` | **The provider's** shared rate limit, with `retryAfterSeconds` when sent (429). |
+| `rate_out_of_date` | The submitted rate differs from ours beyond the 15% tolerance (400). |
+| `coin_not_available` | The provider cannot source this coin right now (400). |
+| `invalid_nin_format` | A NIN is not 11 digits — the same code from our check and Linq's (400). |
+| `idempotency_conflict` | The `idempotencyKey` was used for a different request (409). |
+| `unauthorized` | No order access token on `GET /offramp/orders/:orderId` (401). |
+| `forbidden` | Authenticated but not allowed — the metrics scrape token or the OPA policy refused the request (403). |
+| `order_not_found` | Unknown id, malformed id, or a token that is not its — indistinguishable (404). |
+| `provider_rejected` | The provider refused (4xx) with no usable code of its own. |
+| `provider_error` | The provider failed (5xx) with no usable code of its own (answered as 502). |
+| `provider_timeout` | The provider did not answer in time (504). |
+| `provider_unreachable` | No connection to the provider was made (502). |
+| `not_found` | No route matched (404). |
+| `origin_not_allowed` | The browser's origin is not on `CORS_ALLOWED_ORIGINS` (403). The request never reached the rail. |
+| `internal_error` | An unexpected failure on our side (500). |
+
+**Provider codes pass through verbatim** in the same position —
+`nin_already_used`, `customer_not_verified`, `customer_not_found` and the rest.
+They are an open set: a client must default on a `code` it does not recognise.
+They are never remapped onto the codes above; a mapped guess sends a person down
+the wrong branch with confident copy.
+
+**A `code` is never absent.** When the provider fails without one, wraith
+assigns a fallback from the status alone — `rate_limited` for a 429,
+`provider_rejected` for any other 4xx, `provider_error` for a 5xx — because a
+client cannot branch on a shape that sometimes lacks the field.
+
+| Linq status | We return | `code` when Linq sent none |
+| --- | --- | --- |
+| 4xx | the same status, with Linq's message | `provider_rejected` (429 → `rate_limited`) |
+| 5xx | `502` — the caller did nothing wrong | `provider_error` |
+| timeout | `504` | `provider_timeout` |
+| unreachable | `502` | `provider_unreachable` |
 
 Every money-moving response carries `Cache-Control: no-store`.
 
@@ -101,7 +162,9 @@ POST /ngn/customers
 
 Safe to call again: Linq returns the existing customer with `created: false`, so a
 client retrying after a dropped response cannot create two customers for one
-person.
+person. It is keyed on `customerRef` alone, though, so a repeat with different
+details keeps the first ones. What is and is not safe to repeat across all the
+rails is in [idempotency.md](./idempotency.md).
 
 ### 2. Verify by NIN — once per person, ever
 
@@ -158,9 +221,41 @@ cheapest way to hold it correctly is not to hold it. **Any future change that ad
 a NIN to a stored shape changes what this service legally is.**
 
 An 11-digit shape check runs here so an obvious typo is answered without spending
-a verification attempt, which Linq rate-limits. `submitCustomerKyc` is
-deliberately **not** retried — a retried identity submission is a second
-verification attempt against that limit.
+a verification attempt, which Linq rate-limits.
+
+**Retries.** A NIN verifies once, ever, so a provider blip must not read as a
+refusal. `submitCustomerKyc` retries a provider **5xx** or a connection that got
+no answer, with 1s then 2s backoff, at most three attempts, all inside one 35s
+budget, which is under the clients' 40s ceiling. It never retries a **4xx**
+(`nin_already_used`, `invalid_nin_format`, a 429): those are answers, and each
+retry spends a rate-limited attempt. It never retries **its own timeout**
+either, because the provider may still be working on the NIN it already sent.
+
+Before any resend it asks `GET /b2b/customers/status`, which takes the reference
+alone. If the customer is already verified (the attempt landed and only the
+answer was lost), that is returned and the NIN is not sent again. If the status
+cannot be read either, the original failure is returned rather than resending
+blind.
+
+**Failures.** The provider documented these on 2026-10-14. `code` is forwarded
+verbatim; branch on it, never on `error`.
+
+| `code` | Provider status | wraith answers |
+| --- | --- | --- |
+| `invalid_nin_format` | 400 | 400 — also sent by wraith's own 11-digit check |
+| `nin_already_used` | 409 | 409 |
+| `nin_verification_failed` | 422 | 422 |
+| `kyc_provider_error` | 502 | 502 |
+| `kyc_internal_error` | 500 | 502 (a provider 5xx is ours to own) |
+
+An **undocumented** code is passed through as sent, never mapped onto one of
+these. A body with **no usable code** gets wraith's stable fallback rather than
+an absent key (#287): `provider_rejected` for a 4xx, `provider_error` for a
+5xx — and `error` still says only that the request failed and its status,
+never a cause nobody sent. Every case, with the provider's body and wraith's
+answer side by side, is in
+[`fixtures/linq/kyc-errors.json`](../fixtures/linq/kyc-errors.json); the clients
+test against that same file.
 
 ### 3. Lock a rate
 
@@ -176,6 +271,12 @@ order wrong.
 
 Linq returns a **bare number** here, not an object like `/b2b/rate` does, so it is
 parsed defensively and anything `≤ 0` is refused rather than passed on as a price.
+
+**The path says onramp; the side of the book depends on the coin.** `coin=xlm` is
+quoted from Linq's buy side (`/onramprate`). `coin=usdc` is quoted from the sell
+side (`/b2b/rate`), because the only thing USDC buys on these routes is a bill —
+see [Which rate a bill is priced at](#which-rate-a-bill-is-priced-at). The rule is
+one function, `ngnRail` in `src/api/ngn.ts`.
 
 ### 4. Create the order
 
@@ -257,6 +358,47 @@ biller failing does not un-spend their XLM. It is validated before the request,
 because a missing refund address is otherwise only discovered at the moment the
 user's money is already gone.
 
+### Which rate a bill is priced at
+
+Linq has two rates, about 7% apart: a buy side (`/onramprate`) and a sell side
+(`/b2b/rate`). A bill is a sale — crypto in, naira spent — but every bill was
+priced from the buy side, because the clients read `GET /ngn/onramp/rate` for it.
+
+On 2026-11-11 Linq refused a USDC airtime order priced that way:
+
+```
+400  AmountStableCoin and rate do not match the current market rate
+```
+
+The sides stood at 1,480.71 and 1,380.71 that morning. So `GET /ngn/onramp/rate`
+now answers `coin=usdc` from the sell side, and the price guard on `POST
+/ngn/bills` measures against the same number.
+
+| Coin | Side | Why |
+|---|---|---|
+| USDC | sell (`/b2b/rate`) | A USDC bill at the buy rate is refused. |
+| XLM | buy (`/onramprate`) | XLM bills priced this way are accepted and vend. Unchanged. |
+
+Two things here are not known, and are written down so nobody mistakes them for
+facts:
+
+- **That the sell side is what Linq checks a USDC bill against is inferred**, from
+  the refusal above and from cash-outs settling at it. Linq has not confirmed it.
+- **Whether Linq checks an XLM bill's rate at all.** If it does not, and settles
+  an XLM deposit at its own sell-side value, an XLM bill may be vending slightly
+  less than the amount on screen. Nobody has compared the airtime received with
+  the amount asked for.
+
+It is fixed on the rate route, and not by re-pricing the order on the server,
+because the phone computes how much to send from the rate it was given. The
+deposit is whatever the phone decided; see the next section for what Linq does
+with a deposit that does not match the order.
+
+A refused order is not free. Linq starts a cooldown on order creation after any
+attempt, including one it refused, and answers the next one with `429 Rate limit
+exceeded: Please wait before creating another order`. A user who retries a
+refusal sees "busy" instead of the reason.
+
 ### Manual deposit
 
 Linq settles at whatever amount actually arrives, converted at the locked rate —
@@ -312,6 +454,47 @@ through unchanged** — that is Linq telling us something true about the request
 (an unverified customer, an order that is not yours), and papering over it with
 a last-known row would turn "this order is not yours" into a status page.
 
+**The stale body has the live answer's shape.** It is built field by field in
+the live field names for the rail — never by spreading the record, whose
+column names (`amountNGN`, `kind`, …) are not the provider's and which carries
+fields no caller should receive (`walletAddress`, `rate`, the settled amounts,
+`txHash`). Fields the record does not hold are left out, not invented.
+
+A stale bill (`GET /ngn/bills/:orderId`):
+
+```json
+{ "orderId": "…", "customerRef": "…",
+  "status": "settled (completed)", "providerStatus": "settled",
+  "billCategory": "airtime",
+  "amountNgn": 1000, "amountStableCoin": 0.75,
+  "updated": "2026-10-02T18:00:00.000Z",
+  "stale": true, "reason": "Linq is unreachable; this is our last known status" }
+```
+
+- `status` is translated exactly as the live route translates it
+  (`billStatusForClients`), so a bill recorded as `settled` still ends the
+  bills screen's wait; the recorded word is kept as `providerStatus`.
+- The deposit `wallet`, `description` and `created` exist only in the
+  provider's answer and are omitted. The address the record holds for a bill
+  is the *refund* address, so it is not sent as `wallet`.
+- `updated` is the record's last update, in the live answer's name.
+
+A stale onramp order (`GET /ngn/onramp/orders/:orderId`):
+
+```json
+{ "orderId": "…", "customerRef": "…",
+  "status": "settled", "providerStatus": "settled",
+  "amount": 6, "amountNgn": 8137,
+  "stale": true, "reason": "Linq is unreachable; this is our last known status" }
+```
+
+- `status` is the recorded word, as the live onramp route sends it, with the
+  same word as `providerStatus`.
+- `amount` is the stablecoin amount under the live status answer's name (the
+  record calls it `amountStableCoin`).
+- The bank details (`bankName`, `accountNumber`, `accountName`) exist only in
+  the provider's answer and are omitted.
+
 Recording happens *after* the response is sent and never throws. The user is
 holding bank details or a deposit address they need; our bookkeeping must not
 stand between them and that. If the write fails, it is logged loudly and the
@@ -335,9 +518,14 @@ id belongs to": the offramp table first, then `NgnOrder`. An id in neither is
 logged and ignored; nothing here creates a row, because an event for an order we
 never placed is not ours to act on.
 
-Reconciliation is idempotent by construction — it writes settled figures to a row
-keyed on the order id, so a redelivery writes the same values rather than
-double-counting. The 200 is sent *before* reconciling, because Linq times out at
+Reconciliation is idempotent per event and order-safe for finished orders — it
+writes settled figures to a row keyed on the order id, ignores late non-terminal
+events (such as `order.processing` arriving after `order.completed` or
+`order.failed`) with a single log line so status, settled amounts and
+`orders_terminal_total` stay intact, and still lets through subsequent terminal
+statuses (`refunded`), failure endings (`rejected`), and refunds/reversals in
+progress (`refund_pending` — updating status for the sweep first and recording a
+money failure when the final ending arrives; [idempotency.md](./idempotency.md)). The 200 is sent *before* reconciling, because Linq times out at
 10 seconds and marks the delivery failed, and a database write on a throttled
 instance can outlast that.
 
@@ -354,6 +542,8 @@ instance can outlast that.
 | `SOROBAN_RPC_URL_MAINNET` | for indexing | **Not needed by these rails** — they are plain HTTP to Linq. But listing `mainnet` in `NETWORKS` turns on the mainnet *indexer*, which does need it. Without it the indexer skips mainnet and says so; the API, and everything here, keeps serving. |
 | `OFFRAMP_LOOKUP_MAX_FAILURES` | no (`10`) | Offramp failed lookups per window. |
 | `OFFRAMP_LOOKUP_WINDOW_MS` | no (`900000`) | Offramp lookup window. |
+| `OFFRAMP_MAX_AMOUNT_NGN` | no (`10000000`) | Largest `amountNGN` an offramp order may carry. |
+| `OFFRAMP_MAX_AMOUNT_STABLECOIN` | no (`10000`) | Largest `amountStableCoin` an offramp order may carry. |
 
 ## Schema convergence
 
@@ -378,6 +568,10 @@ on their own.
 ```
 src/__tests__/linq/bills.test.ts     the coin trap, refundAddress, auth header
 src/__tests__/routes/ngn.test.ts     mainnet gate, C-address refusal, NIN absence
+src/__tests__/routes/railErrorShape.test.ts     one { error, code } per rail, and nothing leaking (#287)
+src/__tests__/linq/idempotency.test.ts     what a retry repeats, per provider call
+src/__tests__/routes/idempotency.test.ts   the same request twice, per route
+src/__tests__/fakes/linqProvider.ts        the fake provider those two run against
 ```
 
 The route tests need `NETWORKS=testnet,mainnet` in the environment, because

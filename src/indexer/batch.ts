@@ -22,7 +22,7 @@
 
 import { parseEvents } from "../decoder";
 import {
-  upsertTransfers,
+  upsertTransfersReturning,
   upsertAccountSummaries,
   upsertNftTransfers,
   getNftMetadata,
@@ -33,9 +33,15 @@ import { parseHostFnEvent, upsertHostFnLogs, type HostFnRecord } from "./host-fn
 import { tagSacTransfers } from "./sac-detect";
 import { parseLpShareEvents, upsertLpShareTransfers } from "./lp-shares";
 import { enrichNftMetadata } from "./nft-metadata";
-import { isNftTransferEvent, parseNftEvents, fetchNftMetadata } from "../ingester/nft";
+import { isNftEvent, parseNftEvents, fetchNftMetadata } from "../ingester/nft";
 import { getTokenMetadata } from "../tokenCache";
-import { transfersStoredTotal } from "../metrics";
+import { transfersStoredTotal, eventsSkippedTotal } from "../metrics";
+import {
+  announcementEventsFrom,
+  parseAnnouncementEvents,
+  resolveStealthAnnouncerContractIds,
+  upsertAnnouncements,
+} from "../stealth/announcements";
 import type { RawEvent } from "../rpc";
 import type { Network } from "../network";
 
@@ -43,17 +49,26 @@ export type BatchContext = {
   network: Network;
   /** Contracts established as liquidity pools; grown as new pools are seen. */
   knownLpPools: Set<string>;
+  /**
+   * Whether newly stored records should be broadcast on the live emitters
+   * (`transferEmitter` for WebSocket, GraphQL subscriptions and webhooks;
+   * `hostFnLogEmitter` for GraphQL host-fn subscriptions). Defaults to `true`
+   * so live poll loops keep notifying subscribers, while historical backfills
+   * pass `false` unless live replay was explicitly requested.
+   */
+  notifyLive?: boolean;
 };
 
 export type BatchResult = {
   fungibleInserted: number;
   nftInserted: number;
   lpInserted: number;
+  announcementsInserted?: number;
 };
 
 /** Total rows newly stored by a batch, across every record type. */
 export function batchTotal(r: BatchResult): number {
-  return r.fungibleInserted + r.nftInserted + r.lpInserted;
+  return r.fungibleInserted + r.nftInserted + r.lpInserted + (r.announcementsInserted ?? 0);
 }
 
 /**
@@ -67,25 +82,28 @@ export async function processEventBatch(
 ): Promise<BatchResult> {
   const net = ctx.network;
   const { knownLpPools } = ctx;
+  const notifyLive = ctx.notifyLive ?? true;
 
-  // Split events by type: NFT (4 topics) vs fungible (3 topics)
-  const fungibleEvents = events.filter((e) => !isNftTransferEvent(e));
-  const nftRawEvents   = events.filter((e) => isNftTransferEvent(e));
+  // Split events by type. An NFT event is a 4-topic `transfer`, or a 2-topic
+  // `mint`/`burn` whose data is a u32 token id — the last of which the
+  // fungible path must not also claim, hence one predicate used both ways.
+  const fungibleEvents = events.filter((e) => !isNftEvent(e));
+  const nftRawEvents   = events.filter((e) => isNftEvent(e));
 
   // ── Fungible path ────────────────────────────────────────────────────────────
-  const records  = parseEvents(fungibleEvents);
+  const records  = parseEvents(fungibleEvents, net);
   // Tag each transfer with whether its contract is a SAC (#136). Best-effort:
   // a detection failure must never block ingest, so default to false on error.
   await tagSacTransfers(records, undefined, net).catch((e: unknown) =>
     console.error(`[indexer/${net}] SAC detection failed:`, e)
   );
-  const inserted = await upsertTransfers(records, net);
+  const insertedRecords = await upsertTransfersReturning(records, net);
+  const inserted = insertedRecords.length;
 
-  // Resolve metadata for every distinct token in this batch. Only a cache miss
-  // reaches RPC, and a miss happens once per contract for the life of the
-  // database — so this is one extra call the first time a token is seen and
-  // free thereafter. Best-effort: a token whose metadata cannot be read is
-  // still worth indexing transfers for.
+  // Resolve metadata for every distinct token in this batch. Successful
+  // lookups are cached; failures are temporarily suppressed with in-memory
+  // negative caching, and concurrent lookups for the same token are deduplicated.
+  // Best-effort: a token whose metadata cannot be read is still worth indexing.
   await Promise.all(
     [...new Set(records.map((r) => r.contractId))].map((contractId) =>
       getTokenMetadata(contractId, net).catch(() => undefined)
@@ -93,27 +111,37 @@ export async function processEventBatch(
   );
   transfersStoredTotal.inc({ network: net, type: "fungible" }, inserted);
 
-  // Update materialized account summaries alongside transfer inserts
-  if (inserted > 0) {
-    await upsertAccountSummaries(records, net).catch((e: unknown) =>
+  // Update materialized account summaries only for newly inserted transfers
+  // so partial-overlap replays never double-count balances or tx counts (#367).
+  if (insertedRecords.length > 0) {
+    await upsertAccountSummaries(insertedRecords, net).catch((e: unknown) =>
       console.error(`[indexer/${net}] Account summary upsert failed:`, e)
     );
   }
 
-  // Broadcast each new record to WebSocket subscribers
-  if (inserted > 0) {
-    records.forEach((record) => emitTransfer(record, net));
+  // Broadcast only newly inserted records to WebSocket subscribers and webhook workers (#367).
+  if (notifyLive && insertedRecords.length > 0) {
+    insertedRecords.forEach((record) => emitTransfer(record, net));
   }
 
   // Log every event as a raw host-fn invocation for downstream consumers (#84)
-  const hostFnRecords = events
-    .map(raw => { try { return parseHostFnEvent(raw); } catch { return null; } })
-    .filter((r): r is HostFnRecord => r !== null);
+  const hostFnParsed = events
+    .map(raw => { try { return parseHostFnEvent(raw); } catch { return null; } });
+  const hostFnDropped = hostFnParsed.filter(r => r === null).length;
+  const hostFnRecords = hostFnParsed.filter((r): r is HostFnRecord => r !== null);
+  if (hostFnDropped > 0) {
+    eventsSkippedTotal.inc({ network: net, reason: "host_fn" }, hostFnDropped);
+    console.warn(`[indexer/${net}] Dropped ${hostFnDropped} host-fn events (parse failure) in this batch`);
+  }
   if (hostFnRecords.length > 0) {
-    await upsertHostFnLogs(hostFnRecords, net).catch((err: unknown) =>
-      console.error(`[indexer/${net}] host-fn log error:`, err),
-    );
-    hostFnRecords.forEach((record) => emitHostFnLog(record, net));
+    const hostFnInserted = await upsertHostFnLogs(hostFnRecords, net).catch((err: unknown) => {
+      console.error(`[indexer/${net}] host-fn log error:`, err);
+      return 0;
+    });
+    transfersStoredTotal.inc({ network: net, type: "host_fn" }, hostFnInserted);
+    if (notifyLive) {
+      hostFnRecords.forEach((record) => emitHostFnLog(record, net));
+    }
   }
 
   // ── LP-share path ──────────────────────────────────────────────────────────
@@ -130,9 +158,17 @@ export async function processEventBatch(
     console.error(`[indexer/${net}] LP-share upsert failed:`, e);
     return 0;
   });
+  if (lpInserted > 0) {
+    transfersStoredTotal.inc({ network: net, type: "lp" }, lpInserted);
+  }
 
   // ── NFT path ─────────────────────────────────────────────────────────────────
   const nftParsed   = parseNftEvents(nftRawEvents);
+  const nftDropped  = nftRawEvents.length - nftParsed.length;
+  if (nftDropped > 0) {
+    eventsSkippedTotal.inc({ network: net, reason: "nft_parse" }, nftDropped);
+    console.warn(`[indexer/${net}] Dropped ${nftDropped} NFT events (parse failure) in this batch`);
+  }
   const nftRecords  = nftParsed.map((p) => p.record);
   const nftInserted = await upsertNftTransfers(nftRecords, net);
   transfersStoredTotal.inc({ network: net, type: "nft" }, nftInserted);
@@ -168,5 +204,23 @@ export async function processEventBatch(
     }
   }
 
-  return { fungibleInserted: inserted, nftInserted, lpInserted };
+  // ── Stealth Announcement path (#1320) ──────────────────────────────────────
+  // Only from a configured announcer contract: see announcementEventsFrom.
+  const announcementRawEvents = announcementEventsFrom(events, resolveStealthAnnouncerContractIds(net));
+  const announcementRecords   = parseAnnouncementEvents(announcementRawEvents);
+  const announcementsDropped  = announcementRawEvents.length - announcementRecords.length;
+  if (announcementsDropped > 0) {
+    eventsSkippedTotal.inc({ network: net, reason: "announcement_parse" }, announcementsDropped);
+    console.warn(`[indexer/${net}] Dropped ${announcementsDropped} stealth announcements (parse failure) in this batch`);
+  }
+  const announcementsInserted = await upsertAnnouncements(announcementRecords, net).catch((e: unknown) => {
+    // Not rethrown, so one table cannot stop every transfer being indexed.
+    // But a lost announcement is a payment nobody finds, so it is counted
+    // where an operator will see it, not only logged.
+    eventsSkippedTotal.inc({ network: net, reason: "announcement_store" }, announcementRecords.length);
+    console.error(`[indexer/${net}] Announcement upsert failed; ${announcementRecords.length} announcements NOT stored:`, e);
+    return 0;
+  });
+
+  return { fungibleInserted: inserted, nftInserted, lpInserted, announcementsInserted };
 }

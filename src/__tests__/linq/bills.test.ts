@@ -122,6 +122,22 @@ describe('payBill', () => {
     expect((global.fetch as jest.Mock).mock.calls).toHaveLength(0);
   });
 
+  // #462: these are our refusals, not the provider's. A 400 with no code falls
+  // through to `provider_rejected` in the route layer, which blames Linq for a
+  // request it was never asked.
+  it.each([
+    ['amountNgn', { amountNgn: 0 }],
+    ['amountStableCoin', { amountStableCoin: 0 }],
+    ['rate', { rate: 0 }],
+    ['refundAddress', { refundAddress: '' }],
+  ])('gives its own %s refusal the invalid_request code', async (_label, override) => {
+    global.fetch = jest.fn() as never;
+    const err = await payBill({ ...base, ...override, coin: 'xlm' }).catch((e) => e);
+    expect(err).toBeInstanceOf(LinqError);
+    expect(err.code).toBe('invalid_request');
+    expect((global.fetch as jest.Mock).mock.calls).toHaveLength(0);
+  });
+
   it('authenticates with the business key, never a consumer token', async () => {
     global.fetch = jest.fn().mockResolvedValue(OK(ORDER)) as never;
     await payBill({ ...base, coin: 'xlm' });
@@ -163,5 +179,160 @@ describe('getBillStatus', () => {
     const { url } = lastCall();
     expect(url).toContain('customerRef=user_789');
     expect(url).toContain('orderId=9e4b1f2a');
+  });
+});
+
+// ─── Shape tests using the fake ───────────────────────────────────────────────
+//
+// These tests verify that bills.ts sends and reads the documented wire shapes.
+// The fake is the single source of truth for provider shapes.
+
+import { installFakeLinq, fakeLinq } from "../fakeLinq";
+
+describe("bills.ts against the fake provider", () => {
+  const G_ADDR = "GBUO4RL4RTGRFSUDUMRFMC75EWYCRTX5OE3PBIXJVDCZULOXQ2TKDR4Z";
+
+  beforeEach(() => {
+    process.env.LINQ_API_KEY = "biz_live_test";
+    process.env.LINQ_BASE_URL = "https://fake.linq.test";
+    installFakeLinq();
+  });
+
+  afterAll(() => {
+    fakeLinq.restore();
+    delete process.env.LINQ_BASE_URL;
+  });
+
+  describe("payBill shapes", () => {
+    it("returns the documented bill order shape", async () => {
+      fakeLinq.seedVerifiedCustomer("veil_bill_shape");
+      const result = await payBill({
+        customerRef: "veil_bill_shape",
+        billCategory: "airtime",
+        provider: "MTN",
+        customerId: "08012345678",
+        amountNgn: 1000,
+        amountStableCoin: 0.75,
+        rate: 1333,
+        coin: "xlm",
+        refundAddress: G_ADDR,
+      });
+      expect(result.id).toMatch(/^fake-order-/);
+      expect(result.wallet).toBeTruthy();
+      expect(result.status).toBe("initiated");
+      expect(result.customerRef).toBe("veil_bill_shape");
+    });
+
+    it("forwards customer_not_verified with the documented code", async () => {
+      fakeLinq.seedUnverifiedCustomer("veil_bill_unverified_shape");
+      const error = await payBill({
+        customerRef: "veil_bill_unverified_shape",
+        billCategory: "airtime",
+        provider: "MTN",
+        customerId: "080",
+        amountNgn: 500,
+        amountStableCoin: 0.5,
+        rate: 1000,
+        coin: "xlm",
+        refundAddress: G_ADDR,
+      }).catch((e) => e);
+      expect(error).toBeInstanceOf(LinqError);
+      expect(error.code).toBe("customer_not_verified");
+      expect(error.status).toBe(422);
+    });
+
+    // 2026-11-11: a USDC airtime order was refused with a 429 the provider
+    // answered in 140ms, and the user was told to try again in a few seconds.
+    // The offramp already waited those seconds itself; bills did not.
+    it("waits out a one-off 429 instead of handing it to the user", async () => {
+      fakeLinq.seedVerifiedCustomer("veil_bill_rl_once");
+      fakeLinq.rateLimitNext("POST /b2b/bills/pay", 0);
+      const order = await payBill({
+        customerRef: "veil_bill_rl_once",
+        billCategory: "airtime",
+        provider: "AIRTEL",
+        customerId: "080",
+        amountNgn: 1000,
+        amountStableCoin: 0.68,
+        rate: 1470,
+        coin: "usdc",
+        refundAddress: G_ADDR,
+      });
+
+      expect(typeof order.wallet).toBe("string");
+      // The refused attempt, then the one that made the order. The fake refuses
+      // a 429 before creating anything, so there is exactly one order.
+      expect(fakeLinq.callCount("POST /b2b/bills/pay")).toBe(2);
+      expect(fakeLinq.getBillOrder(order.id)).toBeDefined();
+    });
+
+    it("still forwards a 429 that does not clear, with the rate_limited code", async () => {
+      const limited = {
+        ok: false,
+        status: 429,
+        headers: { get: (h: string) => (h.toLowerCase() === "retry-after" ? "0" : null) },
+        text: async () => JSON.stringify({ message: "Rate limit exceeded", code: "rate_limited" }),
+      };
+      const fetchMock = jest.fn().mockResolvedValue(limited);
+      global.fetch = fetchMock as unknown as typeof fetch;
+
+      const error = await payBill({
+        customerRef: "veil_bill_rl_shape",
+        billCategory: "data",
+        provider: "Glo",
+        customerId: "080",
+        amountNgn: 1000,
+        amountStableCoin: 0.75,
+        rate: 1333,
+        coin: "xlm",
+        refundAddress: G_ADDR,
+      }).catch((e) => e);
+      expect(error).toBeInstanceOf(LinqError);
+      expect(error.status).toBe(429);
+      expect(error.code).toBe("rate_limited");
+      // The first attempt plus two retries, then it gives up.
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  describe("getBillStatus shapes", () => {
+    it("returns the documented status shape", async () => {
+      fakeLinq.seedVerifiedCustomer("veil_bill_status_shape");
+      const order = await payBill({
+        customerRef: "veil_bill_status_shape",
+        billCategory: "airtime",
+        provider: "MTN",
+        customerId: "080",
+        amountNgn: 500,
+        amountStableCoin: 0.5,
+        rate: 1000,
+        coin: "xlm",
+        refundAddress: G_ADDR,
+      });
+      const status = await getBillStatus("veil_bill_status_shape", order.id);
+      expect(status.orderId).toBe(order.id);
+      expect(status.status).toBe("initiated");
+      expect(status.billCategory).toBe("airtime");
+      expect(status.amountNgn).toBe(500);
+    });
+
+    it("returns order_not_found for a different customer's order", async () => {
+      fakeLinq.seedVerifiedCustomer("veil_bill_owner_shape");
+      const order = await payBill({
+        customerRef: "veil_bill_owner_shape",
+        billCategory: "airtime",
+        provider: "MTN",
+        customerId: "080",
+        amountNgn: 500,
+        amountStableCoin: 0.5,
+        rate: 1000,
+        coin: "xlm",
+        refundAddress: G_ADDR,
+      });
+      const error = await getBillStatus("veil_thief_shape", order.id).catch((e) => e);
+      expect(error).toBeInstanceOf(LinqError);
+      expect(error.code).toBe("order_not_found");
+      expect(error.status).toBe(404);
+    });
   });
 });

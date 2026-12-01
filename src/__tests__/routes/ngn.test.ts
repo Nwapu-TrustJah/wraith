@@ -9,6 +9,7 @@
  */
 import express from "express";
 import request from "supertest";
+import rateLimit from "express-rate-limit";
 
 import { createNgnRouter } from "../../api/ngn";
 import { networkMiddleware } from "../../middleware/network";
@@ -29,6 +30,12 @@ jest.mock("../../linq/bills", () => {
   const actual = jest.requireActual("../../linq/bills");
   return { ...actual, payBill: jest.fn(), getBillStatus: jest.fn() };
 });
+// The sell side of the book. Only `getRate` is replaced: the route file takes
+// `LinqError` from the same module, and that has to stay the real class.
+jest.mock("../../linq/client", () => {
+  const actual = jest.requireActual("../../linq/client");
+  return { ...actual, getRate: jest.fn() };
+});
 jest.mock("../../linq/ngnOrders", () => ({
   recordNgnOrder: jest.fn().mockResolvedValue(undefined),
   findNgnOrder: jest.fn().mockResolvedValue(null),
@@ -44,9 +51,10 @@ import {
 } from "../../linq/onramp";
 import { getBillStatus, payBill } from "../../linq/bills";
 import { findNgnOrder, recordNgnOrder } from "../../linq/ngnOrders";
-import { LinqError } from "../../linq/client";
+import { LinqError, getRate as getSellRate } from "../../linq/client";
 import { usdPerCoin } from "../../linq/coinPrice";
 import { __clearNgnRateCache } from "../../api/ngn";
+import { withOpenApiResponseValidation } from "../../openapi/responseValidator";
 
 const G_ADDRESS = "GBUO4RL4RTGRFSUDUMRFMC75EWYCRTX5OE3PBIXJVDCZULOXQ2TKDR4Z";
 const C_ADDRESS = "CBSJZEIO5C7KC2SF3MKSNXXJSW5G3VTNBX4ATMKUI3B2MR4JKM4R26YF";
@@ -56,7 +64,7 @@ function makeApp() {
   app.use(express.json());
   app.use(networkMiddleware);
   app.use("/ngn", createNgnRouter());
-  return app;
+  return withOpenApiResponseValidation(app);
 }
 
 /** Mainnet is the only network these routes serve. */
@@ -70,6 +78,9 @@ beforeEach(() => {
   jest.clearAllMocks();
   // Shared across requests by design, so it must not leak across tests.
   __clearNgnRateCache();
+  // Set for every test, not per describe: USDC is quoted from the sell side,
+  // and a test that forgot this would otherwise price it off an undefined.
+  (getSellRate as jest.Mock).mockResolvedValue({ rate: 1350, currency: "NGN", coin: "USDC" });
 });
 
 describe("configuration gate", () => {
@@ -170,9 +181,9 @@ describe("the naira rate is fetched once for everyone", () => {
 
   it("serves repeat callers from one fetch", async () => {
     const app = makeApp();
-    await mainnet(request(app).get("/ngn/onramp/rate").query({ coin: "usdc" }));
     await mainnet(request(app).get("/ngn/onramp/rate").query({ coin: "xlm" }));
-    await mainnet(request(app).get("/ngn/onramp/rate").query({ coin: "usdc" }));
+    await mainnet(request(app).get("/ngn/onramp/rate").query({ coin: "xlm" }));
+    await mainnet(request(app).get("/ngn/onramp/rate").query({ coin: "xlm" }));
     expect(getOnrampRate).toHaveBeenCalledTimes(1);
   });
 
@@ -188,24 +199,24 @@ describe("the naira rate is fetched once for everyone", () => {
     const app = makeApp();
     const all = Promise.all(
       [1, 2, 3, 4, 5].map(() =>
-        mainnet(request(app).get("/ngn/onramp/rate").query({ coin: "usdc" })),
+        mainnet(request(app).get("/ngn/onramp/rate").query({ coin: "xlm" })),
       ),
     );
     release(1450);
     const results = await all;
 
     expect(getOnrampRate).toHaveBeenCalledTimes(1);
-    for (const res of results) expect(res.body.rate).toBeCloseTo(1450, 6);
+    for (const res of results) expect(res.body.rate).toBeCloseTo(290, 6);
   });
 
   it("does not cache a failure", async () => {
     (getOnrampRate as jest.Mock).mockRejectedValueOnce(new LinqError("down", 502));
     const app = makeApp();
-    const first = await mainnet(request(app).get("/ngn/onramp/rate").query({ coin: "usdc" }));
+    const first = await mainnet(request(app).get("/ngn/onramp/rate").query({ coin: "xlm" }));
     expect(first.status).toBe(502);
 
     (getOnrampRate as jest.Mock).mockResolvedValue(1450);
-    const second = await mainnet(request(app).get("/ngn/onramp/rate").query({ coin: "usdc" }));
+    const second = await mainnet(request(app).get("/ngn/onramp/rate").query({ coin: "xlm" }));
     expect(second.status).toBe(200);
   });
 });
@@ -227,11 +238,37 @@ describe("the rate is per coin (the ₦1,000-for-0.6-XLM bug)", () => {
     expect(res.body.coin).toBe("xlm");
   });
 
-  it("quotes naira per dollar for USDC, which is the same number as before", async () => {
+  // Linq cannot source USDC for the onramp, but the refusal belongs on order
+  // creation, not here: a quote moves no money, and installed APKs probe this
+  // very route with `coin=usdc` to decide whether to show the naira entry
+  // point at all. Refusing it here would hide the whole feature from everyone
+  // who already has the app, while blocking nothing.
+  it("still quotes USDC, because a quote is not an order", async () => {
     const res = await mainnet(request(makeApp()).get("/ngn/onramp/rate").query({ coin: "usdc" }));
     expect(res.status).toBe(200);
-    expect(res.body.rate).toBeCloseTo(1450, 6);
+    expect(res.body.coin).toBe("usdc");
+    expect(res.body.rate).toBeGreaterThan(0);
   });
+
+  // 2026-11-11: a USDC airtime order priced at the buy rate was refused by the
+  // provider with "AmountStableCoin and rate do not match the current market
+  // rate". The only thing USDC buys on these routes is a bill, a bill is a
+  // sale, and the buy and sell sides were 100 naira apart. The phone works out
+  // how much USDC to send from this number, so this is where it has to be right.
+  it("quotes USDC from the sell side, because a bill is all USDC buys here", async () => {
+    const res = await mainnet(request(makeApp()).get("/ngn/onramp/rate").query({ coin: "usdc" }));
+    expect(res.body.rate).toBeCloseTo(1350, 6);
+    expect(getOnrampRate).not.toHaveBeenCalled();
+  });
+
+  // XLM bills priced from the buy side are accepted and vend. Nothing says the
+  // provider wants the other side there, so nothing moves.
+  it("leaves XLM on the buy side", async () => {
+    const res = await mainnet(request(makeApp()).get("/ngn/onramp/rate").query({ coin: "xlm" }));
+    expect(res.body.rate).toBeCloseTo(290, 6);
+    expect(getSellRate).not.toHaveBeenCalled();
+  });
+
 
   // Linq's own endpoint accepts a coin and ignores it, which is how a wrong
   // number looked like a right one for weeks. Ours refuses.
@@ -288,6 +325,19 @@ describe("the server refuses a mispriced order", () => {
     expect(createOnrampOrder).toHaveBeenCalled();
   });
 
+  // Linq told us on 2026-10-19 that they hold liquidity to provision XLM and
+  // not USDC. This is the direction where that bites: the customer transfers
+  // naira from their own bank app and *Linq* delivers the crypto, so an order
+  // for a coin they cannot source has already taken real money.
+  it("refuses a USDC order, because Linq cannot source it", async () => {
+    const res = await mainnet(
+      request(makeApp()).post("/ngn/onramp/orders").send({ ...order(1450), coin: "usdc" }),
+    );
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("coin_not_available");
+    expect(createOnrampOrder).not.toHaveBeenCalled();
+  });
+
   it("tolerates ordinary drift while the user sits on the confirm screen", async () => {
     (createOnrampOrder as jest.Mock).mockResolvedValue({
       orderId: "o1",
@@ -296,6 +346,144 @@ describe("the server refuses a mispriced order", () => {
     });
     const res = await mainnet(request(makeApp()).post("/ngn/onramp/orders").send(order(300)));
     expect(res.status).toBe(200);
+  });
+});
+
+// #462: a missing or malformed amount used to reach `rejectMispricedRate`
+// first, which spends a rate fetch from an allowance every user shares, and
+// then fell through to a `provider_rejected` code for a request the provider
+// was never asked. These are our refusals, so they carry `invalid_request` and
+// happen before either mock is touched.
+describe("amounts are checked before any rate fetch or provider call", () => {
+  beforeEach(() => {
+    (getOnrampRate as jest.Mock).mockResolvedValue(1450);
+    (usdPerCoin as jest.Mock).mockImplementation(async (c: string) =>
+      c === "usdc" ? 1 : 0.2,
+    );
+  });
+
+  const BAD_AMOUNTS: Array<[string, unknown]> = [
+    ["missing", undefined],
+    ["zero", 0],
+    ["a negative number", -1],
+    ["NaN", NaN],
+    ["Infinity", Infinity],
+    ["a non-numeric string", "abc"],
+    ["an empty string", ""],
+    ["a whitespace-only string", "   "],
+    ["a boolean", true],
+    ["an array", [5]],
+    ["an object", { value: 5 }],
+    ["an overflowing exponent string", "1e999"],
+  ];
+
+  // Plainly fake: no phone number, meter number or real account appears here.
+  const onrampOrder = (over: Record<string, unknown> = {}) => ({
+    customerRef: "ref_test_amount",
+    amountStableCoin: 1,
+    walletAddress: G_ADDRESS,
+    rate: 290,
+    coin: "xlm",
+    ...over,
+  });
+
+  const bill = (over: Record<string, unknown> = {}) => ({
+    customerRef: "ref_test_amount",
+    billCategory: "airtime",
+    provider: "MTN",
+    customerId: "0000000000",
+    amountNgn: 1000,
+    amountStableCoin: 0.75,
+    rate: 290,
+    coin: "xlm",
+    refundAddress: G_ADDRESS,
+    ...over,
+  });
+
+  function expectNoRateOrProviderCall(): void {
+    expect(getOnrampRate).not.toHaveBeenCalled();
+    expect(getSellRate).not.toHaveBeenCalled();
+    expect(usdPerCoin).not.toHaveBeenCalled();
+    expect(createOnrampOrder).not.toHaveBeenCalled();
+    expect(payBill).not.toHaveBeenCalled();
+  }
+
+  it.each(BAD_AMOUNTS)(
+    "refuses %s as amountStableCoin on an onramp order",
+    async (_label, value) => {
+      const res = await mainnet(
+        request(makeApp()).post("/ngn/onramp/orders").send(onrampOrder({ amountStableCoin: value })),
+      );
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe("invalid_request");
+      expect(res.body.error).toMatch(/amountStableCoin/);
+      expectNoRateOrProviderCall();
+    },
+  );
+
+  it.each(BAD_AMOUNTS)("refuses %s as amountNgn on a bill", async (_label, value) => {
+    const res = await mainnet(
+      request(makeApp()).post("/ngn/bills").send(bill({ amountNgn: value })),
+    );
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("invalid_request");
+    expect(res.body.error).toMatch(/amountNgn/);
+    expectNoRateOrProviderCall();
+  });
+
+  it.each(BAD_AMOUNTS)(
+    "refuses %s as amountStableCoin on a bill",
+    async (_label, value) => {
+      const res = await mainnet(
+        request(makeApp()).post("/ngn/bills").send(bill({ amountStableCoin: value })),
+      );
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe("invalid_request");
+      expect(res.body.error).toMatch(/amountStableCoin/);
+      expectNoRateOrProviderCall();
+    },
+  );
+
+  it("accepts a plain decimal string on an onramp order", async () => {
+    (createOnrampOrder as jest.Mock).mockResolvedValue({
+      orderId: "o1",
+      amountNgn: 290,
+      status: "pending",
+    });
+
+    const res = await mainnet(
+      request(makeApp())
+        .post("/ngn/onramp/orders")
+        .send(onrampOrder({ amountStableCoin: "1.5" })),
+    );
+
+    expect(res.status).toBe(200);
+    expect(createOnrampOrder).toHaveBeenCalledWith(
+      expect.objectContaining({ amountStableCoin: 1.5 }),
+    );
+  });
+
+  it("accepts plain decimal strings on a bill", async () => {
+    (payBill as jest.Mock).mockResolvedValue({
+      id: "b1",
+      customerRef: "ref_test_amount",
+      wallet: "GDXYZ",
+      status: "initiated",
+    });
+
+    const res = await mainnet(
+      request(makeApp())
+        .post("/ngn/bills")
+        .send(bill({ amountNgn: "1000", amountStableCoin: "0.75" })),
+    );
+
+    expect(res.status).toBe(200);
+    expect(payBill).toHaveBeenCalledWith(
+      expect.objectContaining({ amountNgn: 1000, amountStableCoin: 0.75 }),
+    );
   });
 });
 
@@ -345,7 +533,7 @@ describe("provider error codes", () => {
     expect(res.body.error).toBe("NIN already used");
   });
 
-  it("omits code entirely when the provider sent none", async () => {
+  it("answers a provider failure with no code with a stable wraith code", async () => {
     (submitCustomerKyc as jest.Mock).mockRejectedValue(new LinqError("Something broke", 400));
 
     const res = await mainnet(
@@ -353,8 +541,12 @@ describe("provider error codes", () => {
     );
 
     expect(res.status).toBe(400);
-    expect(res.body).not.toHaveProperty("code");
+    // #287: the key is never absent. A 4xx the provider gave no code for is
+    // `provider_rejected`; the message still passes through for the prose.
+    expect(res.body.code).toBe("provider_rejected");
     expect(res.body.error).toBe("Something broke");
+    // The one error shape, with nothing else riding along.
+    expect(Object.keys(res.body).sort()).toEqual(["code", "error"]);
   });
 });
 
@@ -434,7 +626,7 @@ describe("onramp rate", () => {
     (getOnrampRate as jest.Mock).mockResolvedValue(1356.15);
     (usdPerCoin as jest.Mock).mockResolvedValue(1);
 
-    const ask = () => mainnet(request(makeApp()).get("/ngn/onramp/rate").query({ coin: "usdc" }));
+    const ask = () => mainnet(request(makeApp()).get("/ngn/onramp/rate").query({ coin: "xlm" }));
     const first = await ask();
     const second = await ask();
 
@@ -510,6 +702,50 @@ describe("bills", () => {
     expect(res.status).toBe(200);
     expect(res.body.wallet).toBe("GDXYZ");
     expect(payBill).toHaveBeenCalledWith(expect.objectContaining({ coin: "xlm", refundAddress: G_ADDRESS }));
+  });
+
+  const usdcBill = (rate: number) => ({
+    customerRef: "u",
+    billCategory: "airtime",
+    provider: "AIRTEL",
+    customerId: "08012345678",
+    amountNgn: 1000,
+    amountStableCoin: Number((1000 / rate).toFixed(7)),
+    rate,
+    coin: "usdc",
+    refundAddress: G_ADDRESS,
+  });
+
+  it("passes on a USDC bill priced at the rate the route quoted", async () => {
+    (payBill as jest.Mock).mockResolvedValue({
+      id: "9e4b1f2a",
+      customerRef: "u",
+      wallet: "GDXYZ",
+      status: "initiated",
+    });
+
+    const quoted = await mainnet(
+      request(makeApp()).get("/ngn/onramp/rate").query({ coin: "usdc" }),
+    );
+    const res = await mainnet(
+      request(makeApp()).post("/ngn/bills").send(usdcBill(quoted.body.rate)),
+    );
+
+    expect(res.status).toBe(200);
+    expect(payBill).toHaveBeenCalledWith(
+      expect.objectContaining({ coin: "usdc", rate: 1350, amountStableCoin: 0.7407407 }),
+    );
+  });
+
+  // The guard measures a USDC bill against the side it is quoted from. Against
+  // the buy side (1450) this rate is 13.8% out and would pass; against the sell
+  // side (1350) it is 22% out.
+  it("measures a USDC bill's rate against the sell side", async () => {
+    const res = await mainnet(request(makeApp()).post("/ngn/bills").send(usdcBill(1650)));
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("rate_out_of_date");
+    expect(payBill).not.toHaveBeenCalled();
   });
 
   it("refuses an unknown bill category", async () => {
@@ -657,6 +893,176 @@ describe("falling back to our own record", () => {
     expect(res.body.status).toBe("initiated");
   });
 
+  // The record as `findNgnOrder` returns it: our column names, amounts as
+  // strings, and fields no caller should receive. Plainly fake throughout.
+  const recordedBill = (status: string) => ({
+    orderId: "9e4b1f2a",
+    customerRef: "u",
+    walletAddress: G_ADDRESS,
+    status,
+    kind: "bill",
+    coin: "xlm",
+    amountStableCoin: "0.75",
+    amountNGN: "1000",
+    rate: "1333",
+    billCategory: "airtime",
+    provider: "MTN",
+    settledStableCoin: null,
+    settledNGN: null,
+    txHash: null,
+    updatedAt: new Date("2026-10-02T18:00:00Z"),
+  });
+
+  it("sends a settled bill with a status the bills screen ends on", async () => {
+    (getBillStatus as jest.Mock).mockRejectedValue(new LinqError("Could not reach Linq", 502));
+    (findNgnOrder as jest.Mock).mockResolvedValue(recordedBill("settled"));
+
+    const res = await mainnet(request(makeApp()).get("/ngn/bills/9e4b1f2a?customerRef=u"));
+
+    expect(res.status).toBe(200);
+    expect(res.body.stale).toBe(true);
+    // `settled` is not a word the bills screen ends on; the live route
+    // translates it, so the stale one must too — with the provider's own
+    // word kept alongside.
+    expect(res.body.status).toBe("settled (completed)");
+    expect(res.body.providerStatus).toBe("settled");
+    // The fallback is looked up under the request's own reference: a record
+    // belonging to another customerRef comes back null from findNgnOrder
+    // and is never returned.
+    expect(findNgnOrder).toHaveBeenCalledWith("mainnet", "u", "9e4b1f2a");
+  });
+
+  // The exact stale bill body: the live field names we hold, plus the stale
+  // markers. Nothing from the record's own vocabulary rides along.
+  const recordedBillKeys = [
+    "orderId",
+    "customerRef",
+    "status",
+    "providerStatus",
+    "billCategory",
+    "amountNgn",
+    "amountStableCoin",
+    "updated",
+    "stale",
+    "reason",
+  ];
+
+  it("sends a failed bill with a status the bills screen ends on", async () => {
+    (getBillStatus as jest.Mock).mockRejectedValue(new LinqError("Could not reach Linq", 504));
+    (findNgnOrder as jest.Mock).mockResolvedValue(recordedBill("refunded"));
+
+    const res = await mainnet(request(makeApp()).get("/ngn/bills/9e4b1f2a?customerRef=u"));
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe("refunded (failed)");
+    expect(res.body.providerStatus).toBe("refunded");
+    expect(Object.keys(res.body).sort()).toEqual([...recordedBillKeys].sort());
+  });
+
+  it("builds the stale bill body field by field, in the live field names", async () => {
+    (getBillStatus as jest.Mock).mockRejectedValue(new LinqError("Could not reach Linq", 502));
+    (findNgnOrder as jest.Mock).mockResolvedValue(recordedBill("settled"));
+
+    const res = await mainnet(request(makeApp()).get("/ngn/bills/9e4b1f2a?customerRef=u"));
+
+    expect(Object.keys(res.body).sort()).toEqual([...recordedBillKeys].sort());
+    // Amounts arrive as numbers, as the live answer carries them — not as
+    // the record's strings under the record's capitalisation.
+    expect(res.body.amountNgn).toBe(1000);
+    expect(res.body.amountStableCoin).toBe(0.75);
+    expect(res.body.updated).toBe("2026-10-02T18:00:00.000Z");
+    // The record's internal fields are not sent: no refund address under any
+    // name, no rate, no settled amounts, no hash.
+    expect(JSON.stringify(res.body)).not.toContain(G_ADDRESS);
+    for (const leaked of ["walletAddress", "kind", "coin", "rate", "provider", "settledNGN", "settledStableCoin", "txHash", "amountNGN", "updatedAt"]) {
+      expect(res.body[leaked]).toBeUndefined();
+    }
+  });
+
+  it("gives the stale bill the live answer's field names", async () => {
+    const app = makeApp();
+    (getBillStatus as jest.Mock).mockResolvedValue({
+      orderId: "9e4b1f2a",
+      customerRef: "u",
+      status: "settled",
+      billCategory: "airtime",
+      amountNgn: 1000,
+      amountStableCoin: 0.75,
+      wallet: "GDEPOSIT",
+      description: "airtime payment settled",
+      created: "2026-10-02T17:00:00Z",
+      updated: "2026-10-02T18:00:00Z",
+    });
+    const live = await mainnet(request(app).get("/ngn/bills/9e4b1f2a?customerRef=u"));
+    expect(live.status).toBe(200);
+
+    (getBillStatus as jest.Mock).mockRejectedValue(new LinqError("Could not reach Linq", 502));
+    (findNgnOrder as jest.Mock).mockResolvedValue(recordedBill("settled"));
+    const stale = await mainnet(request(app).get("/ngn/bills/9e4b1f2a?customerRef=u"));
+
+    // Every stale field is one the live answer uses, apart from the stale
+    // markers themselves. The live fields we do not hold — the deposit
+    // wallet, the description, the creation time — are left out, not
+    // invented.
+    for (const key of Object.keys(stale.body)) {
+      if (key === "stale" || key === "reason") continue;
+      expect(Object.keys(live.body)).toContain(key);
+    }
+    expect(stale.body.wallet).toBeUndefined();
+    expect(stale.body.description).toBeUndefined();
+    expect(stale.body.created).toBeUndefined();
+  });
+
+  it("answers a stale onramp order in the live field names, with providerStatus", async () => {
+    (getOnrampStatus as jest.Mock).mockRejectedValue(new LinqError("Could not reach Linq", 502));
+    (findNgnOrder as jest.Mock).mockResolvedValue({
+      orderId: "47ca0421",
+      customerRef: "u",
+      walletAddress: G_ADDRESS,
+      status: "settled",
+      kind: "onramp",
+      coin: "xlm",
+      amountStableCoin: "6",
+      amountNGN: "8137",
+      rate: "290",
+      billCategory: null,
+      provider: null,
+      settledStableCoin: null,
+      settledNGN: null,
+      txHash: null,
+      updatedAt: new Date("2026-10-02T18:00:00Z"),
+    });
+
+    const res = await mainnet(request(makeApp()).get("/ngn/onramp/orders/47ca0421?customerRef=u"));
+
+    expect(res.status).toBe(200);
+    expect(res.body.stale).toBe(true);
+    // The live onramp route does not translate, so neither does the stale
+    // one; the provider's word is also kept as providerStatus, as on bills.
+    expect(res.body.status).toBe("settled");
+    expect(res.body.providerStatus).toBe("settled");
+    // Linq names the stablecoin amount `amount` in a status answer.
+    expect(res.body.amount).toBe(6);
+    expect(res.body.amountNgn).toBe(8137);
+    // The exact key set: the live fields we hold, plus providerStatus and
+    // the stale markers. The bank details exist only in the provider's
+    // answer, so they are left out rather than invented.
+    expect(Object.keys(res.body).sort()).toEqual(
+      ["orderId", "customerRef", "status", "providerStatus", "amount", "amountNgn", "stale", "reason"].sort(),
+    );
+    expect(JSON.stringify(res.body)).not.toContain(G_ADDRESS);
+  });
+
+  it("does not fall back on a 4xx from Linq on the onramp either", async () => {
+    (getOnrampStatus as jest.Mock).mockRejectedValue(new LinqError("Order not found", 404));
+    (findNgnOrder as jest.Mock).mockResolvedValue(recordedBill("settled"));
+
+    const res = await mainnet(request(makeApp()).get("/ngn/onramp/orders/47ca0421?customerRef=u"));
+
+    expect(res.status).toBe(404);
+    expect(res.body.stale).toBeUndefined();
+  });
+
   // A 4xx is Linq telling us something true about the request. Papering over it
   // with a stale row would turn "this order is not yours" into a status page.
   it("does not fall back on a 4xx from Linq", async () => {
@@ -676,5 +1082,333 @@ describe("falling back to our own record", () => {
     const res = await mainnet(request(makeApp()).get("/ngn/onramp/orders/47ca0421?customerRef=u"));
 
     expect(res.status).toBe(502);
+  });
+});
+
+// ─── Rate limiting on creating routes (issue #245) ───────────────────────────
+//
+// The rate limiters are injected via `createNgnRouter(options)`, the same
+// pattern already used for `lookupLimiter`. That lets us drive the window
+// via env vars and set a tiny limit in tests without having to wait minutes.
+//
+// Key property to verify: our 429 and the provider's 429 are distinguishable.
+// When we refuse, the body carries `code: "veil_rate_limited"`. When the
+// provider refuses (forwarded through `sendLinqError`), it carries
+// `code: "rate_limited"`. A client can branch on these rather than guessing.
+
+describe("rate limiting on creating routes", () => {
+  // Use real express-rate-limit instances with tiny limits so tests hit them
+  // in a small number of requests, without relying on timing.
+  //
+  // Two scopes per route, matching the issue requirement: "scoped per customer
+  // reference as well as per IP." The per-IP limiter catches one caller with
+  // many references; the per-reference limiter catches one reference hammered.
+  function makeRateLimitedApp(ipMax: number, refMax: number) {
+    const tinyProvision = rateLimit({
+      windowMs: 60_000, limit: ipMax, skipSuccessfulRequests: false,
+      standardHeaders: true, legacyHeaders: false,
+      message: { error: "Too many provisioning requests. Please wait before trying again.", code: "veil_rate_limited" },
+    });
+    const tinyProvisionRef = rateLimit({
+      windowMs: 60_000, limit: refMax, skipSuccessfulRequests: false,
+      standardHeaders: true, legacyHeaders: false,
+      keyGenerator: (req: any) => {
+        const ref = req.body?.customerRef;
+        return typeof ref === "string" && ref ? `ref:${ref}` : "ref:_none_";
+      },
+      message: { error: "Too many provisioning requests for this customer.", code: "veil_rate_limited" },
+    });
+    const tinyKyc = rateLimit({
+      windowMs: 60_000, limit: ipMax, skipSuccessfulRequests: false,
+      standardHeaders: true, legacyHeaders: false,
+      message: { error: "Too many identity verification attempts. Please wait before trying again.", code: "veil_rate_limited" },
+    });
+    const tinyKycRef = rateLimit({
+      windowMs: 60_000, limit: refMax, skipSuccessfulRequests: false,
+      standardHeaders: true, legacyHeaders: false,
+      keyGenerator: (req: any) => {
+        const ref = req.body?.customerRef;
+        return typeof ref === "string" && ref ? `ref:${ref}` : "ref:_none_";
+      },
+      message: { error: "Too many KYC attempts for this customer.", code: "veil_rate_limited" },
+    });
+    const tinyOrders = rateLimit({
+      windowMs: 60_000, limit: ipMax, skipSuccessfulRequests: false,
+      standardHeaders: true, legacyHeaders: false,
+      message: { error: "Too many order requests. Please wait before trying again.", code: "veil_rate_limited" },
+    });
+    const tinyOrdersRef = rateLimit({
+      windowMs: 60_000, limit: refMax, skipSuccessfulRequests: false,
+      standardHeaders: true, legacyHeaders: false,
+      keyGenerator: (req: any) => {
+        const ref = req.body?.customerRef;
+        return typeof ref === "string" && ref ? `ref:${ref}` : "ref:_none_";
+      },
+      message: { error: "Too many order requests for this customer.", code: "veil_rate_limited" },
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use(networkMiddleware);
+    app.use(
+      "/ngn",
+      createNgnRouter({
+        provisionLimiter: tinyProvision,
+        provisionRefLimiter: tinyProvisionRef,
+        kycLimiter: tinyKyc,
+        kycRefLimiter: tinyKycRef,
+        ordersLimiter: tinyOrders,
+        ordersRefLimiter: tinyOrdersRef,
+      }),
+    );
+    return app;
+  }
+
+  beforeEach(() => {
+    (getOnrampRate as jest.Mock).mockResolvedValue(1450);
+    (usdPerCoin as jest.Mock).mockImplementation(async (c: string) =>
+      c === "usdc" ? 1 : 0.2,
+    );
+    (provisionCustomer as jest.Mock).mockResolvedValue({
+      customerRef: "u",
+      verified: false,
+      created: true,
+    });
+    (submitCustomerKyc as jest.Mock).mockResolvedValue({
+      customerRef: "u",
+      verified: true,
+      status: "verified",
+    });
+    (createOnrampOrder as jest.Mock).mockResolvedValue({
+      orderId: "o1",
+      amountNgn: 290,
+      status: "awaiting payment",
+    });
+    (payBill as jest.Mock).mockResolvedValue({
+      id: "b1",
+      customerRef: "u",
+      wallet: "GDXYZ",
+      status: "initiated",
+    });
+  });
+
+  describe("POST /ngn/customers is rate-limited per IP", () => {
+    it("refuses past the per-IP limit with veil_rate_limited code", async () => {
+      // IP limit = 2, ref limit = 100 (high so only the IP limit is exercised).
+      const app = makeRateLimitedApp(2, 100);
+      const body = { customerRef: "u", firstName: "A", lastName: "B", email: "a@b.com", phone: "080" };
+
+      const first = await mainnet(request(app).post("/ngn/customers").send(body));
+      const second = await mainnet(request(app).post("/ngn/customers").send(body));
+      const third = await mainnet(request(app).post("/ngn/customers").send(body));
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect(third.status).toBe(429);
+      expect(third.body.code).toBe("veil_rate_limited");
+    });
+
+    it("returns standard rate-limit headers so clients can back off correctly", async () => {
+      const app = makeRateLimitedApp(1, 100);
+      await mainnet(
+        request(app)
+          .post("/ngn/customers")
+          .send({ customerRef: "u", firstName: "A", lastName: "B", email: "a@b.com", phone: "080" }),
+      );
+      const overLimit = await mainnet(
+        request(app)
+          .post("/ngn/customers")
+          .send({ customerRef: "u", firstName: "A", lastName: "B", email: "a@b.com", phone: "080" }),
+      );
+      expect(overLimit.status).toBe(429);
+      // RateLimit-Limit is sent by standardHeaders:true.
+      expect(overLimit.headers["ratelimit-limit"] ?? overLimit.headers["x-ratelimit-limit"]).toBeDefined();
+    });
+  });
+
+  describe("POST /ngn/customers is rate-limited per reference", () => {
+    it("refuses past the per-reference limit even with IP budget remaining", async () => {
+      // IP limit = 100 (high), ref limit = 1 — so only the per-reference limiter trips.
+      const app = makeRateLimitedApp(100, 1);
+      const body = { customerRef: "same_ref", firstName: "A", lastName: "B", email: "a@b.com", phone: "080" };
+
+      const first = await mainnet(request(app).post("/ngn/customers").send(body));
+      const second = await mainnet(request(app).post("/ngn/customers").send(body));
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(429);
+      expect(second.body.code).toBe("veil_rate_limited");
+    });
+
+    it("one abusive caller with many references is caught by the per-IP limit", async () => {
+      // IP limit = 2, ref limit = 100 — the per-IP limit should catch this,
+      // since each request uses a different customerRef.
+      const app = makeRateLimitedApp(2, 100);
+      const makeBody = (ref: string) => ({
+        customerRef: ref, firstName: "A", lastName: "B", email: `${ref}@b.com`, phone: "080",
+      });
+
+      const first = await mainnet(request(app).post("/ngn/customers").send(makeBody("ref1")));
+      const second = await mainnet(request(app).post("/ngn/customers").send(makeBody("ref2")));
+      const third = await mainnet(request(app).post("/ngn/customers").send(makeBody("ref3")));
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect(third.status).toBe(429);
+      expect(third.body.code).toBe("veil_rate_limited");
+    });
+  });
+
+  describe("POST /ngn/customers/kyc is rate-limited per IP", () => {
+    it("refuses past the per-IP limit with veil_rate_limited, not rate_limited", async () => {
+      const app = makeRateLimitedApp(1, 100);
+      const body = { customerRef: "u", nin: "12345678901" };
+
+      const first = await mainnet(request(app).post("/ngn/customers/kyc").send(body));
+      const second = await mainnet(request(app).post("/ngn/customers/kyc").send(body));
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(429);
+      expect(second.body.code).toBe("veil_rate_limited");
+    });
+
+    it("counts successful KYC requests (the limit protects the provider, not just abuse)", async () => {
+      const app = makeRateLimitedApp(1, 100);
+      const body = { customerRef: "u", nin: "12345678901" };
+
+      await mainnet(request(app).post("/ngn/customers/kyc").send(body));
+      const refused = await mainnet(request(app).post("/ngn/customers/kyc").send(body));
+      expect(refused.status).toBe(429);
+    });
+  });
+
+  describe("POST /ngn/customers/kyc is rate-limited per reference", () => {
+    it("refuses past the per-reference limit even with IP budget remaining", async () => {
+      const app = makeRateLimitedApp(100, 1);
+      const body = { customerRef: "same_ref", nin: "12345678901" };
+
+      const first = await mainnet(request(app).post("/ngn/customers/kyc").send(body));
+      const second = await mainnet(request(app).post("/ngn/customers/kyc").send(body));
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(429);
+      expect(second.body.code).toBe("veil_rate_limited");
+    });
+  });
+
+  describe("POST /ngn/onramp/orders is rate-limited per IP", () => {
+    it("refuses past the per-IP limit with veil_rate_limited", async () => {
+      const app = makeRateLimitedApp(2, 100);
+      const body = {
+        customerRef: "u",
+        amountStableCoin: 1,
+        walletAddress: G_ADDRESS,
+        rate: 290,
+        coin: "xlm",
+      };
+
+      const first = await mainnet(request(app).post("/ngn/onramp/orders").send(body));
+      const second = await mainnet(request(app).post("/ngn/onramp/orders").send(body));
+      const third = await mainnet(request(app).post("/ngn/onramp/orders").send(body));
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect(third.status).toBe(429);
+      expect(third.body.code).toBe("veil_rate_limited");
+    });
+  });
+
+  describe("POST /ngn/onramp/orders is rate-limited per reference", () => {
+    it("refuses past the per-reference limit even with IP budget remaining", async () => {
+      const app = makeRateLimitedApp(100, 1);
+      const body = {
+        customerRef: "same_ref",
+        amountStableCoin: 1,
+        walletAddress: G_ADDRESS,
+        rate: 290,
+        coin: "xlm",
+      };
+
+      const first = await mainnet(request(app).post("/ngn/onramp/orders").send(body));
+      const second = await mainnet(request(app).post("/ngn/onramp/orders").send(body));
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(429);
+      expect(second.body.code).toBe("veil_rate_limited");
+    });
+  });
+
+  describe("POST /ngn/bills is rate-limited per IP and per reference", () => {
+    it("refuses past the per-IP limit", async () => {
+      const app = makeRateLimitedApp(1, 100);
+      const body = {
+        customerRef: "u",
+        billCategory: "airtime",
+        provider: "MTN",
+        customerId: "080",
+        amountNgn: 500,
+        amountStableCoin: 500 / 290,
+        rate: 290,
+        coin: "xlm",
+        refundAddress: G_ADDRESS,
+      };
+
+      await mainnet(request(app).post("/ngn/bills").send(body));
+      const refused = await mainnet(request(app).post("/ngn/bills").send(body));
+
+      expect(refused.status).toBe(429);
+      expect(refused.body.code).toBe("veil_rate_limited");
+    });
+
+    it("refuses past the per-reference limit even with IP budget remaining", async () => {
+      const app = makeRateLimitedApp(100, 1);
+      const body = {
+        customerRef: "same_ref",
+        billCategory: "airtime",
+        provider: "MTN",
+        customerId: "080",
+        amountNgn: 500,
+        amountStableCoin: 500 / 290,
+        rate: 290,
+        coin: "xlm",
+        refundAddress: G_ADDRESS,
+      };
+
+      const first = await mainnet(request(app).post("/ngn/bills").send(body));
+      const second = await mainnet(request(app).post("/ngn/bills").send(body));
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(429);
+      expect(second.body.code).toBe("veil_rate_limited");
+    });
+  });
+
+  describe("our 429 is distinguishable from the provider's 429", () => {
+    it("veil_rate_limited (ours) vs rate_limited (provider's)", async () => {
+      // Provider returns rate_limited when IT is rate-limited.
+      (provisionCustomer as jest.Mock).mockRejectedValue(
+        new LinqError("Rate limit exceeded", 429, "rate_limited"),
+      );
+      // Use the normal (non-rate-limited) app to let the request through to the mock.
+      const normalApp = makeApp();
+      const providerLimited = await mainnet(
+        request(normalApp)
+          .post("/ngn/customers")
+          .send({ customerRef: "u", firstName: "A", lastName: "B", email: "a@b.com", phone: "080" }),
+      );
+      expect(providerLimited.status).toBe(429);
+      // Provider's code is distinct from ours.
+      expect(providerLimited.body.code).toBe("rate_limited");
+
+      // Our rate limiter on a separate tiny-limit app.
+      const app = makeRateLimitedApp(0, 100); // IP limit of 0 = refuses every request
+      const ourLimited = await mainnet(
+        request(app)
+          .post("/ngn/customers")
+          .send({ customerRef: "u", firstName: "A", lastName: "B", email: "a@b.com", phone: "080" }),
+      );
+      expect(ourLimited.status).toBe(429);
+      expect(ourLimited.body.code).toBe("veil_rate_limited");
+    });
   });
 });

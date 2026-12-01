@@ -10,6 +10,7 @@ import { toDisplayAmount } from "./amount";
 // indexer loop (#161) and the API selector (#163) pass it explicitly.
 
 export { toDisplayAmount } from "./amount";
+export { withReadReplicas, withPrimary, disconnectReplicas } from "./db/router";
 
 import { withReadReplicas } from "./db/router";
 import { observeDbQuery } from "./metrics";
@@ -26,6 +27,12 @@ export const prisma =
   globalForPrisma.prisma ??
   withReadReplicas(
     new PrismaClient({
+      // `query` only in development: it prints every statement, which is
+      // noise in production and can carry parameter values into the log.
+      // `error` stays in both. Prisma's error log goes to stdout, never to a
+      // caller — the response-side leak was closed separately — and this is
+      // the only place a failed write on a money-moving route becomes visible
+      // at all, since the route handlers answer 500 without logging.
       log:
         process.env.NODE_ENV === "development"
           ? ["query", "warn", "error"]
@@ -196,6 +203,45 @@ export async function upsertTransfers(
   return result.count;
 }
 
+/**
+ * Idempotently insert a batch of transfer events and return only the records
+ * that were newly persisted (#367).
+ *
+ * Uses a single `INSERT ... ON CONFLICT DO NOTHING RETURNING "eventId"`
+ * statement via Prisma's `createManyAndReturn` so downstream steps
+ * (`upsertAccountSummaries`, live emitters) operate exclusively on rows that
+ * actually entered `TokenTransfer`, preventing double-counting and duplicate
+ * notifications on overlapping replays without extra round-trips.
+ */
+export async function upsertTransfersReturning(
+  records: TransferRecord[],
+  network?: Network
+): Promise<TransferRecord[]> {
+  if (records.length === 0) return [];
+  const net = resolveNetwork(network);
+
+  const inserted = await observeDbQuery("upsertTransfersReturning", () =>
+    prisma.tokenTransfer.createManyAndReturn({
+      data: records.map((r) => ({ ...r, network: net })),
+      skipDuplicates: true,
+      select: { eventId: true },
+    })
+  );
+
+  if (inserted.length === 0) return [];
+
+  // Consume each returned eventId once so duplicate eventIds within the same
+  // batch are only forwarded once, matching Postgres ON CONFLICT DO NOTHING.
+  const insertedIds = new Set(inserted.map((row) => row.eventId));
+  const insertedRecords: TransferRecord[] = [];
+  for (const record of records) {
+    if (insertedIds.delete(record.eventId)) {
+      insertedRecords.push(record);
+    }
+  }
+  return insertedRecords;
+}
+
 // ─── Indexer state helpers ─────────────────────────────────────────────────
 /**
  * Read the last indexed ledger from DB.
@@ -320,27 +366,57 @@ export async function clearBackfillCursor(network?: Network): Promise<void> {
 const RETENTION_DAYS = parseInt(process.env.RETENTION_DAYS ?? "30", 10);
 
 /**
- * Delete transfers older than RETENTION_DAYS to keep the DB within free-tier limits.
- * Returns the number of rows deleted.
+ * Delete indexed events older than RETENTION_DAYS to keep the DB within
+ * free-tier limits. Returns the number of rows deleted across all tables.
+ *
+ * **Every indexed table, not just transfers.** This pruned `TokenTransfer`
+ * alone for a long time while the indexer wrote to four tables, and on
+ * 2026-10-27 that filled the shared Supabase disk and put the whole project
+ * into read-only mode: `HostFnLog` had reached 1,776 MB over 3.64 million rows
+ * — more than every other table in the database combined — while `TokenTransfer`
+ * sat at 80 kB precisely because this function was keeping it trimmed. Writes
+ * stopped for wraith and Lens together, and recovery meant truncating the table
+ * by hand.
+ *
+ * So the rule, and the reason the list is spelled out rather than defaulted:
+ * **a new table the indexer writes to must be added here.** `rollbackToLedger`
+ * already enumerates the same four, and the two lists are meant to agree.
+ *
+ * Scoped to one network, like every other bulk delete here: pruning testnet
+ * must never delete mainnet history, which is the more expensive of the two to
+ * re-index.
  */
 export async function pruneOldTransfers(network?: Network): Promise<number> {
   const net = resolveNetwork(network);
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - RETENTION_DAYS);
+  const where = { network: net, ledgerClosedAt: { lt: cutoff } };
 
-  // Scoped to one network: pruning testnet must never delete mainnet history,
-  // which is the more expensive of the two to re-index.
-  const result = await prisma.tokenTransfer.deleteMany({
-    where: { network: net, ledgerClosedAt: { lt: cutoff } },
-  });
+  // Separate statements rather than one transaction: these are independent
+  // deletes of millions of rows, and holding them open together is what makes a
+  // prune block the indexer that scheduled it.
+  const deleted: Record<string, number> = {};
+  for (const [label, run] of [
+    ["transfers", () => prisma.tokenTransfer.deleteMany({ where })],
+    ["nftTransfers", () => prisma.nftTransfer.deleteMany({ where })],
+    ["hostFnLogs", () => prisma.hostFnLog.deleteMany({ where })],
+    ["lpShareTransfers", () => prisma.lpShareTransfer.deleteMany({ where })],
+  ] as const) {
+    deleted[label] = (await run()).count;
+  }
 
-  if (result.count > 0) {
+  const total = Object.values(deleted).reduce((sum, n) => sum + n, 0);
+  if (total > 0) {
+    const detail = Object.entries(deleted)
+      .filter(([, n]) => n > 0)
+      .map(([label, n]) => `${label}=${n}`)
+      .join(" ");
     console.log(
-      `[prune] Deleted ${result.count} ${net} transfers older than ${RETENTION_DAYS} days (before ${cutoff.toISOString()})`
+      `[prune] Deleted ${total} ${net} rows older than ${RETENTION_DAYS} days (before ${cutoff.toISOString()}): ${detail}`
     );
   }
 
-  return result.count;
+  return total;
 }
 
 // ─── Query helpers ─────────────────────────────────────────────────────────
@@ -722,13 +798,24 @@ export async function getNftOwner(
 // ─── Account summary helpers ───────────────────────────────────────────────
 
 /**
+ * Pairs per multi-row `INSERT`. Eight bound parameters per row keeps one
+ * statement far below Postgres's 65535-parameter limit, while a 1,000-address
+ * batch — the size a busy ledger produces — is still a single statement.
+ */
+export const ACCOUNT_SUMMARY_CHUNK_SIZE = 1000;
+
+/**
  * Incrementally update materialized aggregates for every address touched by
  * `records`. Called inside the same logical write as upsertTransfers so the
  * two tables never diverge.
  *
  * Strategy:
- *   1. Accumulate per-(address, contractId) deltas in memory.
- *   2. Emit one raw UPSERT per unique pair — O(unique addresses) DB round-trips.
+ *   1. Accumulate per-(address, contractId) deltas in memory, so each pair
+ *      appears exactly once — Postgres rejects an `ON CONFLICT DO UPDATE` that
+ *      touches the same row twice in one statement.
+ *   2. Emit a multi-row raw UPSERT for each fixed-size chunk of pairs, all
+ *      inside one transaction, so a batch either applies completely or not at
+ *      all.
  *
  * Using raw SQL because Prisma cannot do arithmetic on string-typed NUMERIC columns.
  */
@@ -766,31 +853,39 @@ export async function upsertAccountSummaries(
     if (toAddress)   touch(toAddress,   contractId, 0n, amt, ledgerClosedAt);
   }
 
-  for (const { address, contractId, sent, received, count, lastAt } of deltas.values()) {
-    const sentStr     = sent.toString();
-    const receivedStr = received.toString();
-    const netStr      = (received - sent).toString();
+  const pairs = [...deltas.values()];
+  const statements: Prisma.Sql[] = [];
+
+  for (let i = 0; i < pairs.length; i += ACCOUNT_SUMMARY_CHUNK_SIZE) {
+    const rows = pairs
+      .slice(i, i + ACCOUNT_SUMMARY_CHUNK_SIZE)
+      .map(
+        ({ address, contractId, sent, received, count, lastAt }) =>
+          Prisma.sql`(${networkName}, ${address}, ${contractId}, ${sent.toString()}, ${received.toString()}, ${(received - sent).toString()}, ${count}, ${lastAt}, NOW())`
+      );
 
     // The ON CONFLICT target must name the same columns as the unique index,
     // which #159 widened to (network, address, contractId). Leaving the old
     // two-column target here would raise
     // "no unique or exclusion constraint matching the ON CONFLICT specification"
     // on every write, not merely mis-scope the aggregate.
-    await prisma.$executeRaw`
+    statements.push(Prisma.sql`
       INSERT INTO wraith."AccountSummary"
         ("network", address, "contractId", "totalSent", "totalReceived", net, "txCount", "lastActivityAt", "updatedAt")
-      VALUES
-        (${networkName}, ${address}, ${contractId}, ${sentStr}, ${receivedStr}, ${netStr}, ${count}, ${lastAt}, NOW())
+      VALUES ${Prisma.join(rows)}
       ON CONFLICT ("network", address, "contractId") DO UPDATE SET
-        "totalSent"      = (wraith."AccountSummary"."totalSent"::NUMERIC     + ${sentStr}::NUMERIC)::TEXT,
-        "totalReceived"  = (wraith."AccountSummary"."totalReceived"::NUMERIC  + ${receivedStr}::NUMERIC)::TEXT,
-        net              = (wraith."AccountSummary"."totalReceived"::NUMERIC  + ${receivedStr}::NUMERIC
-                           - wraith."AccountSummary"."totalSent"::NUMERIC     - ${sentStr}::NUMERIC)::TEXT,
-        "txCount"        = wraith."AccountSummary"."txCount" + ${count},
-        "lastActivityAt" = GREATEST(wraith."AccountSummary"."lastActivityAt", ${lastAt}),
+        "totalSent"      = (wraith."AccountSummary"."totalSent"::NUMERIC     + EXCLUDED."totalSent"::NUMERIC)::TEXT,
+        "totalReceived"  = (wraith."AccountSummary"."totalReceived"::NUMERIC  + EXCLUDED."totalReceived"::NUMERIC)::TEXT,
+        net              = (wraith."AccountSummary"."totalReceived"::NUMERIC  + EXCLUDED."totalReceived"::NUMERIC
+                           - wraith."AccountSummary"."totalSent"::NUMERIC     - EXCLUDED."totalSent"::NUMERIC)::TEXT,
+        "txCount"        = wraith."AccountSummary"."txCount" + EXCLUDED."txCount",
+        "lastActivityAt" = GREATEST(wraith."AccountSummary"."lastActivityAt", EXCLUDED."lastActivityAt"),
         "updatedAt"      = NOW()
-    `;
+    `);
   }
+
+  // One transaction for every chunk: all of the batch applies, or none of it.
+  await prisma.$transaction(statements.map((statement) => prisma.$executeRaw(statement)));
 }
 
 /**
@@ -1065,3 +1160,13 @@ export async function queryPopularAssets(params: PopularAssetsQueryParams) {
 
   return { total, assets };
 }
+
+// ─── Stealth Announcements ──────────────────────────────────────────────────
+export {
+  queryAnnouncements,
+  upsertAnnouncements,
+  type StealthAnnouncementRecord,
+  type AnnouncementQueryParams,
+  type AnnouncementPage,
+} from "./stealth/announcements";
+
