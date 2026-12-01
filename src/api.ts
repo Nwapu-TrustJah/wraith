@@ -17,6 +17,7 @@ import { createGraphQLMiddleware } from "./graphql/server";
 import { createPopularAssetsRouter } from "./routes/assets/popular";
 import { createExportsRouter } from "./routes/exports";
 import { createSearchRouter } from "./routes/search";
+import { createOpsRouter } from "./api/routes";
 import { cacheMiddleware } from "./cache/redis";
 import {
   hostFnQuerySchema,
@@ -277,6 +278,11 @@ export function createApp(): express.Application {
 
   // ─── Fuzzy search across accounts, assets, and contracts ──────────────────
   app.use("/search", cacheMiddleware({ ttlMs: SEARCH_CACHE_TTL_MS }), createSearchRouter());
+
+  // ─── OPS endpoints (operator-only, no cors()) ───────────────────────────
+  // Admin OPS routes are gated behind OPS_TOKEN and mounted WITHOUT cors().
+  // They are not browser-facing and cors() would quietly relax that.
+  app.use("/ops", createOpsRouter());
 
   // ─── Helpers ─────────────────────────────────────────────────────────────
   const parseIntParam = (val: unknown, fallback: number): number => {

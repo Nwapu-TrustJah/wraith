@@ -461,6 +461,51 @@ const internalDescription =
   "Internal endpoint. Not part of the public data API: " +
   "(provider callback / wallet-only cash-out surface served on behalf of the Veil wallet client).";
 
+// Push admin routes: operator-only, gated behind OPS_TOKEN, mounted without
+// cors(). Like the offramp routes they are internal admin surfaces, not public
+// data API endpoints.
+const pushAdminDescription =
+  "Internal endpoint. Not part of the public data API: operator push-sending surface, gated behind OPS_TOKEN.";
+
+registry.registerPath({
+  method: "post",
+  path: "/ops/push",
+  summary: "Send push messages (admin)",
+  description: pushAdminDescription,
+  "x-internal": true,
+  responses: {
+    202: { description: "Queued" },
+    401: { description: "Unauthorized", content: { "application/json": { schema: errorResponseSchema } } },
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/ops/push/tickets",
+  summary: "List push tickets (admin audit)",
+  description: pushAdminDescription,
+  "x-internal": true,
+  responses: {
+    200: { description: "OK", content: { "application/json": { schema: { type: "object" } } } },
+    401: { description: "Unauthorized", content: { "application/json": { schema: errorResponseSchema } } },
+    ...commonErrorResponses,
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/ops/push/tokens/{tokenhash}",
+  summary: "Mark a push token inactive (admin)",
+  description: pushAdminDescription,
+  "x-internal": true,
+  responses: {
+    200: { description: "OK", content: { "application/json": { schema: { type: "object" } } } },
+    401: { description: "Unauthorized", content: { "application/json": { schema: errorResponseSchema } } },
+    ...commonErrorResponses,
+  },
+});
+
 registry.registerPath({
   method: "post",
   path: "/webhooks/linq",

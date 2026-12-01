@@ -19,7 +19,7 @@ Environment:
   EVENTS_BATCH_SIZE     Max events per RPC call (default: 10000)
 `;
 
-function parseArgs(argv: string[]): Record<string, string | number | boolean> {
+export function parseArgs(argv: string[]): Record<string, string | number | boolean> {
   const args: Record<string, string | number | boolean> = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
