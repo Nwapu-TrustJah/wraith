@@ -1,14 +1,16 @@
 import { Router, Request, Response, NextFunction } from "express";
-import { prisma } from "../db";
 import { ExpoPushMessage } from "./types";
 import { ExpoClient } from "./expoClient";
-import { chunkMessages } from "./rateLimiter";
-import { checkBatchSize } from "./rateLimiter";
+import { chunkMessages, checkBatchSize } from "./rateLimiter";
 import { sendBatch } from "./index";
-import { listTickets } from "./store";
+import { deactivateToken, listTickets, registerToken } from "./store";
+import { pushMessageSchema, pushTokenRegistrationSchema } from "./schemas";
 import { requestNetwork } from "../middleware/network";
-import { z } from "zod";
-import type { Network } from "../network";
+
+export { pushMessageSchema };
+export type { PushMessageInput } from "./schemas";
+
+const TOKEN_HASH_PATTERN = /^[0-9a-f]{64}$/i;
 
 /**
  * The push admin surface.
@@ -19,21 +21,11 @@ import type { Network } from "../network";
  * constant-time comparison would be one more place for it to drift. This
  * router is never mounted with `cors()` — /ops is an operator surface, not a
  * browser API.
+ *
+ * Every operation resolves its network through {@link requestNetwork}, exactly
+ * like the read API, so `?network=`/`X-Network` selects the same rows for
+ * sending, ticket listing, registration and deletion.
  */
-export const pushMessageSchema = z.object({
-  to: z.string().trim().min(1),
-  title: z.string().optional(),
-  body: z.string().optional(),
-  data: z.record(z.string(), z.unknown()).optional(),
-  sound: z.enum(["default"]).nullable().optional(),
-  badge: z.number().int().min(0).optional(),
-  channelId: z.string().optional(),
-  priority: z.enum(["default", "high"]).optional(),
-  ttl: z.number().int().min(0).max(2419200).optional(),
-});
-
-export type PushMessageInput = z.infer<typeof pushMessageSchema>;
-
 export function createPushRouter(): Router {
   const router = Router();
 
@@ -51,15 +43,16 @@ export function createPushRouter(): Router {
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const input = req.body;
-        let messages: PushMessageInput[];
+        let messages: unknown[];
 
         if (Array.isArray(input)) {
-          // Validate each item in the array.
           messages = input;
           for (let i = 0; i < messages.length; i++) {
-            const s = pushMessageSchema.safeParse(messages[i]);
-            if (!s.success) {
-              res.status(400).json({ error: s.error.issues[0]?.message ?? "invalid message at index " + i });
+            const parsed = pushMessageSchema.safeParse(messages[i]);
+            if (!parsed.success) {
+              res
+                .status(400)
+                .json({ error: parsed.error.issues[0]?.message ?? "invalid message at index " + i });
               return;
             }
           }
@@ -72,20 +65,61 @@ export function createPushRouter(): Router {
           messages = [input];
         }
 
-        const rateCheck = checkBatchSize(messages.map((m) => ({ length: 1 })));
+        const rateCheck = checkBatchSize([{ length: messages.length }]);
         if (!rateCheck.ok) {
           res.status(400).json({ error: rateCheck.reason });
           return;
         }
 
-        const body: ExpoPushMessage[] = messages as unknown as ExpoPushMessage[];
+        const network = requestNetwork(req);
         const client = new ExpoClient();
-        const results = await sendBatch(client, messages, chunkMessages(messages));
+        const results = await sendBatch(
+          client,
+          messages as unknown as ExpoPushMessage[],
+          network,
+        );
 
         res.status(202).json({
           ok: true,
           queued: messages.length,
           tickets: results,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // ── POST /tokens ───────────────────────────────────────────────────────────
+  /**
+   * Register (or re-activate) a device token.
+   *
+   * Body: { token: string, label?: string }. The raw token is hashed with
+   * SHA-256 and only the hash is stored or returned.
+   *
+   * Response 200:
+   *   { ok: true, tokenHash, label, active: true }
+   */
+  router.post(
+    "/tokens",
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const parsed = pushTokenRegistrationSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res
+            .status(400)
+            .json({ error: parsed.error.issues[0]?.message ?? "invalid token registration" });
+          return;
+        }
+
+        const network = requestNetwork(req);
+        const registration = await registerToken(network, parsed.data.token, parsed.data.label);
+
+        res.json({
+          ok: true,
+          tokenHash: registration.tokenHash,
+          label: registration.label,
+          active: registration.active,
         });
       } catch (err) {
         next(err);
@@ -117,8 +151,8 @@ export function createPushRouter(): Router {
         );
         const offset = parseInt(String(req.query.offset ?? "0"), 10) || 0;
 
-        const net = requestNetwork(req);
-        const tickets = await listTickets(net, limit, offset);
+        const network = requestNetwork(req);
+        const tickets = await listTickets(network, limit, offset);
         res.json({ tickets, limit, offset });
       } catch (err) {
         next(err);
@@ -130,7 +164,8 @@ export function createPushRouter(): Router {
   /**
    * Mark a push token as inactive (delete-like soft delete).
    *
-   * Path param `:tokenHash` is the SHA-256 hex of the raw Expo push token.
+   * Path param `:tokenHash` is the SHA-256 hex of the raw Expo push token. The
+   * same hash is stored in PushToken.token, so this matches directly.
    */
   router.delete(
     "/tokens/:tokenHash",
@@ -141,27 +176,16 @@ export function createPushRouter(): Router {
           res.status(400).json({ error: "tokenHash is required" });
           return;
         }
-        if (!/^[0-9a-f]{64}$/i.test(tokenHash)) {
+        if (!TOKEN_HASH_PATTERN.test(tokenHash)) {
           res.status(400).json({ error: "tokenHash must be a 64-char hex string" });
           return;
         }
 
-        // Find any ticket whose stored tokenHash matches, then mark the
-        // associated PushToken inactive.
-        const tickets = await prisma.pushTicket.findMany({
-          where: { tokenHash },
-          select: { network: true, id: true },
-        } as Parameters<typeof prisma.pushTicket.findMany>[0]);
-        if (tickets.length === 0) {
+        const network = requestNetwork(req);
+        const count = await deactivateToken(network, tokenHash.toLowerCase());
+        if (count === 0) {
           res.status(404).json({ error: "token not found" });
           return;
-        }
-        const network = tickets[0].network as Network;
-        for (const t of tickets) {
-          await prisma.pushToken.updateMany({
-            where: { network, token: tokenHash },
-            data: { active: false },
-          });
         }
         res.json({ ok: true });
       } catch (err) {

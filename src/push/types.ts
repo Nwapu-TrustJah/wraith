@@ -1,5 +1,3 @@
-import { PrismaClient } from "@prisma/client";
-
 export type Network = "testnet" | "mainnet";
 export type PushStatus = "ok" | "error";
 export type PushError = "DeviceNotRegistered" | "InvalidCredentials" | string;

@@ -1,45 +1,128 @@
-import { describe, it, expect, jest } from "@jest/globals";
+import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import { ExpoClient, ExpoSendError } from "../../push/expoClient";
-import type { ExpoPushTicket } from "../../push/types";
 
-describe("ExpoClient", () => {
-  it("exposes sendOne and sendBatch", () => {
-    const client = new ExpoClient();
-    expect(typeof client.sendOne).toBe("function");
-    expect(typeof client.sendBatch).toBe("function");
-  });
-
-  it("constructor accepts a fetchImpl override", () => {
-    const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>();
-    const client = new ExpoClient({ fetchImpl });
-    expect(client).toBeInstanceOf(ExpoClient);
-  });
-});
-
-describe("ExpoClient retry behaviour", () => {
-  const okResponse = {
+function okResponse(data: unknown): Response {
+  return {
     ok: true,
     status: 200,
     statusText: "OK",
-    json: () => Promise.resolve({ data: [{ status: "ok", id: "abc" }] }),
+    json: () => Promise.resolve({ data }),
   } as unknown as Response;
+}
 
-  const failingResponse = (status: number) => ({
+function failingResponse(status: number): Response {
+  return {
     ok: false,
     status,
     statusText: "Error",
     json: () => Promise.resolve({}),
-  } as unknown as Response);
+  } as unknown as Response;
+}
+
+describe("ExpoClient", () => {
+  beforeEach(() => {
+    delete process.env.EXPO_ACCESS_TOKEN;
+    delete process.env.EXPO_REQUEST_TIMEOUT_MS;
+  });
+
+  it("exposes sendOne, sendBatch and getReceipts", () => {
+    const client = new ExpoClient();
+    expect(typeof client.sendOne).toBe("function");
+    expect(typeof client.sendBatch).toBe("function");
+    expect(typeof client.getReceipts).toBe("function");
+  });
+
+  it("always sends a JSON array, even for one message", async () => {
+    const fetchImpl = jest
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValue(okResponse([{ status: "ok", id: "abc" }]));
+    const client = new ExpoClient({ fetchImpl });
+
+    await client.sendBatch([{ to: "ExponentPushToken[single]" }]);
+
+    const body = JSON.parse(String(fetchImpl.mock.calls[0][1].body));
+    expect(Array.isArray(body)).toBe(true);
+    expect(body).toHaveLength(1);
+    expect(body[0].to).toBe("ExponentPushToken[single]");
+  });
+
+  it("normalises a single ticket object returned as data", async () => {
+    const fetchImpl = jest
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValue(okResponse({ status: "ok", id: "single-ticket" }));
+    const client = new ExpoClient({ fetchImpl });
+
+    const tickets = await client.sendBatch([{ to: "ExponentPushToken[x]" }]);
+    expect(tickets).toEqual([{ status: "ok", id: "single-ticket" }]);
+  });
+
+  it("rejects a message over Expo's 4 KiB payload limit without calling fetch", async () => {
+    const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>();
+    const client = new ExpoClient({ fetchImpl });
+
+    await expect(
+      client.sendBatch([{ to: "ExponentPushToken[big]", body: "x".repeat(5000) }]),
+    ).rejects.toMatchObject({ name: "ExpoSendError", statusCode: 413 });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("sends the EXPO_ACCESS_TOKEN as a Bearer header on send and receipts", async () => {
+    const fetchImpl = jest
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(okResponse([{ status: "ok", id: "abc" }]))
+      .mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ data: {} }) } as unknown as Response);
+    const client = new ExpoClient({ fetchImpl, accessToken: "secret-expo-token" });
+
+    await client.sendBatch([{ to: "ExponentPushToken[x]" }]);
+    await client.getReceipts(["ticket-1"]);
+
+    expect((fetchImpl.mock.calls[0][1].headers as Record<string, string>).Authorization).toBe(
+      "Bearer secret-expo-token",
+    );
+    expect((fetchImpl.mock.calls[1][1].headers as Record<string, string>).Authorization).toBe(
+      "Bearer secret-expo-token",
+    );
+  });
+
+  it("aborts a request that exceeds its timeout", async () => {
+    const fetchImpl = jest.fn((_url: string, init: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    });
+    const client = new ExpoClient({ fetchImpl, timeoutMs: 20 });
+
+    await expect(client.sendBatch([{ to: "ExponentPushToken[slow]" }])).rejects.toMatchObject({
+      name: "ExpoSendError",
+      statusCode: 408,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ExpoClient retry behaviour", () => {
+  beforeEach(() => {
+    delete process.env.EXPO_ACCESS_TOKEN;
+    delete process.env.EXPO_REQUEST_TIMEOUT_MS;
+  });
 
   it("throws ExpoSendError on non-retryable 400", async () => {
-    const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>().mockResolvedValue(failingResponse(400));
+    const fetchImpl = jest
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValue(failingResponse(400));
     const client = new ExpoClient({ fetchImpl });
     await expect(client.sendBatch([{ to: "ExponentPushToken[x]" }])).rejects.toThrow(ExpoSendError);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it("throws ExpoSendError on non-retryable 401", async () => {
-    const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>().mockResolvedValue(failingResponse(401));
+    const fetchImpl = jest
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValue(failingResponse(401));
     const client = new ExpoClient({ fetchImpl });
     await expect(client.sendBatch([{ to: "ExponentPushToken[x]" }])).rejects.toThrow(ExpoSendError);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
@@ -50,7 +133,7 @@ describe("ExpoClient retry behaviour", () => {
     const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => {
       callCount++;
       if (callCount <= 3) return failingResponse(429);
-      return okResponse;
+      return okResponse([{ status: "ok", id: "abc" }]);
     });
     const client = new ExpoClient({ fetchImpl });
     const tickets = await client.sendBatch([{ to: "ExponentPushToken[x]" }]);
@@ -59,12 +142,27 @@ describe("ExpoClient retry behaviour", () => {
     expect(callCount).toBeGreaterThan(1);
   }, 20000);
 
+  it("retries a ticket-level MessageRateExceeded", async () => {
+    let callCount = 0;
+    const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => {
+      callCount++;
+      if (callCount === 1) {
+        return okResponse([{ status: "error", details: { error: "MessageRateExceeded" } }]);
+      }
+      return okResponse([{ status: "ok", id: "abc" }]);
+    });
+    const client = new ExpoClient({ fetchImpl });
+    const tickets = await client.sendBatch([{ to: "ExponentPushToken[x]" }]);
+    expect(callCount).toBe(2);
+    expect(tickets[0].status).toBe("ok");
+  }, 10000);
+
   it("retries on 5xx", async () => {
     let callCount = 0;
     const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => {
       callCount++;
       if (callCount === 1) return failingResponse(503);
-      return okResponse;
+      return okResponse([{ status: "ok", id: "abc" }]);
     });
     const client = new ExpoClient({ fetchImpl });
     const tickets = await client.sendBatch([{ to: "ExponentPushToken[x]" }]);
@@ -74,18 +172,12 @@ describe("ExpoClient retry behaviour", () => {
   });
 
   it("returns tickets in the same order as messages", async () => {
-    const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>().mockResolvedValue({
-      ok: true,
-      status: 200,
-      statusText: "OK",
-      json: () =>
-        Promise.resolve({
-          data: [
-            { status: "ok", id: "a" },
-            { status: "error", message: "bad", details: { error: "DeviceNotRegistered" } },
-          ],
-        }),
-    } as unknown as Response);
+    const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>().mockResolvedValue(
+      okResponse([
+        { status: "ok", id: "a" },
+        { status: "error", message: "bad", details: { error: "DeviceNotRegistered" } },
+      ]),
+    );
     const client = new ExpoClient({ fetchImpl });
     const tickets = await client.sendBatch([
       { to: "ExponentPushToken[first]" },
@@ -97,12 +189,9 @@ describe("ExpoClient retry behaviour", () => {
   });
 
   it("throws when ticket count does not match message count", async () => {
-    const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>().mockResolvedValue({
-      ok: true,
-      status: 200,
-      statusText: "OK",
-      json: () => Promise.resolve({ data: [{ status: "ok", id: "a" }] }),
-    } as unknown as Response);
+    const fetchImpl = jest
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValue(okResponse([{ status: "ok", id: "a" }]));
     const client = new ExpoClient({ fetchImpl });
     await expect(
       client.sendBatch([{ to: "ExponentPushToken[a]" }, { to: "ExponentPushToken[b]" }]),

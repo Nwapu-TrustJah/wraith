@@ -1,14 +1,15 @@
 /**
  * Redaction helpers for push-ticket payloads.
  *
- * PushTicket.message is stored verbatim from the send attempt, including the raw
- * Expo push token in `message.to`. That token is semi-sensitive: it is the only
- * credential a device presents to receive pushes, so it should not appear in
- * logs, JSON API responses, or exported audit rows unless the caller has
- * explicit access to the full PushToken row.
+ * A raw Expo push token is the only credential a device presents to receive
+ * pushes, so it must never be stored, logged or returned. `PushTicket.message`
+ * keeps only delivery metadata: the token is replaced by a placeholder derived
+ * from its SHA-256 hash, and the notification title/body/data (which can carry
+ * personal text) are dropped at write time.
  *
- * We redact at the message level rather than at the token level so the rest of
- * the ticket (title, body, data, send time, status) stays readable for ops.
+ * Receipts need the same treatment: Expo may echo `expoPushToken` inside
+ * `details`, and that is a raw credential too. {@link sanitizeReceipt} removes
+ * it before the receipt is stored.
  */
 
 /** Replace the `to` field with a placeholder derived from the token hash. */
@@ -20,12 +21,49 @@ export function redactMessage(message: Record<string, unknown>, tokenHash: strin
   return out;
 }
 
+/** The only fields of a message that are safe to keep for audit. */
+const AUDIT_MESSAGE_FIELDS = ["sound", "badge", "channelId", "priority", "ttl"] as const;
+
+/**
+ * Build the copy of a message stored in `PushTicket.message`.
+ *
+ * The token is hashed and the title/body/data are removed: an audit row needs
+ * to say *that* a push was sent and how, not reproduce the notification or the
+ * device credential.
+ */
+export function toAuditMessage(
+  message: Record<string, unknown>,
+  tokenHash: string,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    to: `<hashed:${tokenHash.slice(0, 8)}…>`,
+  };
+  for (const field of AUDIT_MESSAGE_FIELDS) {
+    if (message[field] !== undefined) out[field] = message[field];
+  }
+  return out;
+}
+
+/** Remove any raw token Expo echoes back inside a receipt's `details`. */
+export function sanitizeReceipt(receipt: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...receipt };
+  const details = out.details;
+  if (details && typeof details === "object" && !Array.isArray(details)) {
+    const cleaned = { ...(details as Record<string, unknown>) };
+    delete cleaned.expoPushToken;
+    delete cleaned.token;
+    delete cleaned.to;
+    out.details = cleaned;
+  }
+  return out;
+}
+
 /** Redacted shape returned by API and audit queries. */
 export type RedactedPushTicket = {
   id: number;
   network: string;
   ticketId: string | null;
-  /** `to` is redacted; the rest of the message is intact. */
+  /** `to` is redacted; the rest of the message is audit metadata only. */
   message: Record<string, unknown>;
   status: "ok" | "error";
   details: Record<string, unknown> | null;

@@ -1,13 +1,16 @@
 import { prisma } from "../db";
 import { createHash } from "crypto";
 import type { ExpoPushMessage, ExpoPushTicket, Network } from "./types";
-import { redactMessage, toRedacted, type RedactedPushTicket } from "./redact";
-import { Prisma } from "@prisma/client";
+import { toRedacted, toAuditMessage, sanitizeReceipt, type RedactedPushTicket } from "./redact";
+import type { Prisma } from "@prisma/client";
 
-// Token stored as SHA-256 hex, matching the access-token pattern elsewhere.
-// We never store the raw token here; the raw token lives in PushToken only.
-function tokenHash(token: string): string {
-  return createHash("sha256").update(token).digest("hex");
+/**
+ * The database stores only the SHA-256 hex of an Expo push token, never the
+ * token itself. Every lookup path hashes the raw token the same way, so
+ * `PushToken.token` and `PushTicket.tokenHash` are directly comparable.
+ */
+export function hashPushToken(token: string): string {
+  return createHash("sha256").update(token.trim()).digest("hex");
 }
 
 export type StoredPushTicket = {
@@ -23,36 +26,46 @@ export type StoredPushTicket = {
   tokenLabel: string | null;
 };
 
+/** A registered token, as far as callers outside this module ever see it. */
+export type TokenRegistration = {
+  tokenHash: string;
+  label: string | null;
+  active: boolean;
+};
+
 /**
- * Persist one ticket (and its owning token reference) for audit/receipt polling.
+ * Persist one ticket for audit/receipt polling.
  *
- * Returns the created row plus the token hash so callers can redact on read.
+ * The message copy is already redacted: no raw token and no notification text
+ * is written to `PushTicket.message`.
  */
 export async function storeTicket(
   network: Network,
   message: ExpoPushMessage,
   ticket: ExpoPushTicket,
-  tokenLabel?: string | null,
-): Promise<{ row: StoredPushTicket; tokenHash: string; tokenLabel: string | null }> {
-  const hash = tokenHash(message.to);
-  const details: Record<string, unknown> | null =
+): Promise<{ row: StoredPushTicket; tokenHash: string }> {
+  const tokenHash = hashPushToken(message.to);
+  const auditMessage = toAuditMessage(message as unknown as Record<string, unknown>, tokenHash);
+  // Expo can echo a raw token in ticket details too; store only the sanitised
+  // copy so no credential reaches the audit row.
+  const rawDetails: Record<string, unknown> | null =
     ticket.details && typeof ticket.details === "object"
       ? { ...(ticket.details as Record<string, unknown>) }
       : null;
+  const details = rawDetails
+    ? ((sanitizeReceipt({ details: rawDetails }).details as Record<string, unknown>) ?? null)
+    : null;
 
-  const row = await prisma.pushTicket.create({
-    data: {
-      network,
-      ticketId: ticket.id ?? null,
-      tokenHash: hash,
-      message: message as unknown as Prisma.InputJsonValue,
-      status: ticket.status,
-      details: details
-        ? (details as Prisma.InputJsonValue)
-        : Prisma.JsonNull,
-      receipt: Prisma.JsonNull,
-    },
-  });
+  const data: Prisma.PushTicketUncheckedCreateInput = {
+    network,
+    ticketId: ticket.id ?? null,
+    tokenHash,
+    message: auditMessage as Prisma.InputJsonValue,
+    status: ticket.status,
+  };
+  if (details) data.details = details as Prisma.InputJsonValue;
+
+  const row = await prisma.pushTicket.create({ data });
 
   return {
     row: {
@@ -65,16 +78,13 @@ export async function storeTicket(
       createdAt: row.createdAt,
       receiptAt: row.receiptAt,
       receipt: row.receipt as Record<string, unknown> | null,
-      tokenLabel: tokenLabel ?? null,
+      tokenLabel: null,
     },
-    tokenHash: hash,
-    tokenLabel: tokenLabel ?? null,
+    tokenHash,
   };
 }
 
-/**
- * Mark one ticket as having a receipt (polled later), storing the receipt JSON.
- */
+/** Mark one ticket as having a receipt (polled later), storing the receipt JSON. */
 export async function recordReceipt(
   ticketId: number,
   receipt: Record<string, unknown>,
@@ -83,14 +93,15 @@ export async function recordReceipt(
     where: { id: ticketId },
     data: {
       receiptAt: new Date(),
-      receipt: receipt as Prisma.InputJsonValue,
+      receipt: sanitizeReceipt(receipt) as Prisma.InputJsonValue,
     },
   });
 }
 
 /**
  * On a DeviceNotRegistered receipt, mark the owning token inactive so the
- * sender will skip it and the scheduler will eventually delete it.
+ * sender will skip it. `PushTicket.tokenHash` and `PushToken.token` hold the
+ * same SHA-256 hex, so this matches the row that actually exists.
  */
 export async function markTokenDeadByReceipt(ticketId: number): Promise<void> {
   const ticket = await prisma.pushTicket.findUnique({ where: { id: ticketId } });
@@ -103,6 +114,78 @@ export async function markTokenDeadByReceipt(ticketId: number): Promise<void> {
     },
     data: { active: false },
   });
+}
+
+/**
+ * Register (or re-activate) a device token.
+ *
+ * Only the hash is persisted. Re-registering an existing token flips it back to
+ * active and updates the label; it never creates a duplicate row.
+ */
+export async function registerToken(
+  network: Network,
+  rawToken: string,
+  label?: string,
+): Promise<TokenRegistration> {
+  const tokenHash = hashPushToken(rawToken);
+  const update: { active: boolean; label?: string } = { active: true };
+  if (label !== undefined) update.label = label;
+
+  const row = await prisma.pushToken.upsert({
+    where: { network_token: { network, token: tokenHash } },
+    create: {
+      network,
+      token: tokenHash,
+      label: label ?? null,
+      active: true,
+    },
+    update,
+  });
+
+  return { tokenHash, label: row.label ?? null, active: row.active };
+}
+
+/** Soft-delete a token by its SHA-256 hash. Returns the number of rows updated. */
+export async function deactivateToken(network: Network, tokenHash: string): Promise<number> {
+  const result = await prisma.pushToken.updateMany({
+    where: { network, token: tokenHash },
+    data: { active: false },
+  });
+  return result.count;
+}
+
+/**
+ * The active/label state for a set of token hashes, keyed by hash.
+ *
+ * One query per send batch instead of one per message. A hash absent from the
+ * map was never registered, and is allowed to send: registration is an opt-in
+ * subscription registry, not an allowlist.
+ */
+export async function tokensByHash(
+  network: Network,
+  tokenHashes: string[],
+): Promise<Map<string, { label: string | null; active: boolean }>> {
+  if (tokenHashes.length === 0) return new Map();
+
+  const rows = await prisma.pushToken.findMany({
+    where: { network, token: { in: tokenHashes } },
+    select: { token: true, label: true, active: true },
+  });
+
+  return new Map(rows.map((row) => [row.token, { label: row.label ?? null, active: row.active }]));
+}
+
+/**
+ * Physically delete inactive tokens older than `olderThan`.
+ *
+ * Deactivation is immediate; deletion is the slow cleanup so a receipt that is
+ * still in flight can still be attributed to a row. The scheduler calls this.
+ */
+export async function pruneInactiveTokens(olderThan: Date): Promise<number> {
+  const result = await prisma.pushToken.deleteMany({
+    where: { active: false, updatedAt: { lt: olderThan } },
+  });
+  return result.count;
 }
 
 /**
@@ -120,16 +203,19 @@ export async function listTickets(
     skip: offset,
   });
 
-  // Build a lookup of raw token → label by hashing each active token.
-  const tokens = await prisma.pushToken.findMany({
-    where: { network, active: true },
-    select: { token: true, label: true },
-  });
+  // PushToken.token is the same hash stored on the ticket, so labels resolve
+  // without ever touching a raw device token.
+  const hashes = [...new Set(rows.map((row) => row.tokenHash))];
+  const tokens = hashes.length
+    ? await prisma.pushToken.findMany({
+        where: { network, token: { in: hashes } },
+        select: { token: true, label: true },
+      })
+    : [];
 
   const tokenByHash = new Map<string, string | null>();
-  for (const t of tokens) {
-    const h = createHash("sha256").update(t.token).digest("hex");
-    tokenByHash.set(h, t.label ?? null);
+  for (const token of tokens) {
+    tokenByHash.set(token.token, token.label ?? null);
   }
 
   return rows.map((row) =>

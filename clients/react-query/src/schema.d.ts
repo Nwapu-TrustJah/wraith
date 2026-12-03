@@ -3363,7 +3363,7 @@ export interface paths {
         put?: never;
         /**
          * Send push messages (admin)
-         * @description Internal endpoint. Not part of the public data API: operator push-sending surface, gated behind OPS_TOKEN.
+         * @description Internal endpoint. Not part of the public data API: operator push-sending surface, gated behind OPS_TOKEN. Answers 503 `not_configured` when OPS_TOKEN is unset on the deployment.
          */
         post: {
             parameters: {
@@ -3449,6 +3449,128 @@ export interface paths {
                         };
                     };
                 };
+                /** @description Ops endpoints are not configured on this deployment (OPS_TOKEN is unset) */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Human-readable message, for display. */
+                            error: string;
+                            /**
+                             * @description Stable machine-readable code to branch on. Wraith codes are a closed, documented set; a client must default on any value it does not recognise.
+                             * @example invalid_request
+                             */
+                            code: string;
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ops/push/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Register a push token (admin)
+         * @description Internal endpoint. Not part of the public data API: operator push-sending surface, gated behind OPS_TOKEN. Answers 503 `not_configured` when OPS_TOKEN is unset on the deployment. The raw device token is hashed with SHA-256 before storage and is never persisted or echoed back.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        /**
+                         * @description Raw Expo push token (for example `ExponentPushToken[...]`). Hashed with SHA-256 before storage; never persisted or returned.
+                         * @example ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]
+                         */
+                        token: string;
+                        /**
+                         * @description Optional human-readable label for ops audit (a user id, tenant or device nickname).
+                         * @example user-42
+                         */
+                        label?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Registered (or re-activated) */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": Record<string, never>;
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Human-readable message, for display. */
+                            error: string;
+                            /**
+                             * @description Stable machine-readable code to branch on. Wraith codes are a closed, documented set; a client must default on any value it does not recognise.
+                             * @example invalid_request
+                             */
+                            code: string;
+                        };
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Human-readable message, for display. */
+                            error: string;
+                            /**
+                             * @description Stable machine-readable code to branch on. Wraith codes are a closed, documented set; a client must default on any value it does not recognise.
+                             * @example invalid_request
+                             */
+                            code: string;
+                        };
+                    };
+                };
+                /** @description Ops endpoints are not configured on this deployment (OPS_TOKEN is unset) */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Human-readable message, for display. */
+                            error: string;
+                            /**
+                             * @description Stable machine-readable code to branch on. Wraith codes are a closed, documented set; a client must default on any value it does not recognise.
+                             * @example invalid_request
+                             */
+                            code: string;
+                        };
+                    };
+                };
             };
         };
         delete?: never;
@@ -3466,7 +3588,7 @@ export interface paths {
         };
         /**
          * List push tickets (admin audit)
-         * @description Internal endpoint. Not part of the public data API: operator push-sending surface, gated behind OPS_TOKEN.
+         * @description Internal endpoint. Not part of the public data API: operator push-sending surface, gated behind OPS_TOKEN. Answers 503 `not_configured` when OPS_TOKEN is unset on the deployment.
          */
         get: {
             parameters: {
@@ -3554,6 +3676,23 @@ export interface paths {
                         };
                     };
                 };
+                /** @description Ops endpoints are not configured on this deployment (OPS_TOKEN is unset) */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Human-readable message, for display. */
+                            error: string;
+                            /**
+                             * @description Stable machine-readable code to branch on. Wraith codes are a closed, documented set; a client must default on any value it does not recognise.
+                             * @example invalid_request
+                             */
+                            code: string;
+                        };
+                    };
+                };
             };
         };
         put?: never;
@@ -3576,7 +3715,7 @@ export interface paths {
         post?: never;
         /**
          * Mark a push token inactive (admin)
-         * @description Internal endpoint. Not part of the public data API: operator push-sending surface, gated behind OPS_TOKEN.
+         * @description Internal endpoint. Not part of the public data API: operator push-sending surface, gated behind OPS_TOKEN. Answers 503 `not_configured` when OPS_TOKEN is unset on the deployment.
          */
         delete: {
             parameters: {
@@ -3649,6 +3788,23 @@ export interface paths {
                 };
                 /** @description Internal Server Error */
                 500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Human-readable message, for display. */
+                            error: string;
+                            /**
+                             * @description Stable machine-readable code to branch on. Wraith codes are a closed, documented set; a client must default on any value it does not recognise.
+                             * @example invalid_request
+                             */
+                            code: string;
+                        };
+                    };
+                };
+                /** @description Ops endpoints are not configured on this deployment (OPS_TOKEN is unset) */
+                503: {
                     headers: {
                         [name: string]: unknown;
                     };

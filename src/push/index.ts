@@ -1,16 +1,9 @@
-import { prisma } from "../db";
 import type { Network } from "../network";
-import { createHash } from "crypto";
+import { currentNetwork } from "../network";
 import { ExpoClient } from "./expoClient";
 import { ExpoPushMessage, ExpoPushTicket } from "./types";
-import { chunkMessages, checkBatchSize } from "./rateLimiter";
-import { storeTicket, recordReceipt } from "./store";
-
-/** Default send configuration. */
-const DEFAULT_CONFIG = {
-  batchSize: 100, // Expo hard cap
-  concurrency: 4, // fan-out limit; kept small to respect Expo's per-second project cap
-};
+import { chunkMessages, expoRateLimiter } from "./rateLimiter";
+import { deactivateToken, hashPushToken, storeTicket, tokensByHash } from "./store";
 
 export interface SendResult {
   ok: boolean;
@@ -22,62 +15,85 @@ export interface SendResult {
   error?: string;
 }
 
+/** The ticket-shaped result for a token that was deactivated before sending. */
+function inactiveTokenTicket(): ExpoPushTicket {
+  return { status: "error", details: { error: "DeviceNotRegistered" } };
+}
+
 /**
- * Send a set of push messages through the Expo push endpoint, storing one
- * PushTicket row per message so receipts can be polled later.
+ * Send push messages through the Expo push endpoint, storing one PushTicket row
+ * per message so receipts can be polled later.
  *
- * `client` is the ExpoClient that does the actual HTTP work. `messages` is the
- * canonical message array (already chunked by the caller via chunkMessages).
- * `chunks` are the same array split into up-to-100-message HTTP requests.
+ * Steps, in order:
+ *   1. Hash every recipient token and look up the registration rows for this
+ *      network. Registered rows with `active: false` are skipped without ever
+ *      contacting Expo.
+ *   2. Chunk the remaining messages into <=100-message requests and wait on the
+ *      shared 600/sec limiter before each one.
+ *   3. After each chunk succeeds, persist its tickets immediately. A timeout or
+ *      network failure on a later chunk therefore cannot lose tickets for
+ *      messages Expo already accepted.
+ *   4. On a `DeviceNotRegistered` ticket, deactivate the matching token row by
+ *      its SHA-256 hash (the same value stored in both tables).
  *
- * Returns one SendResult per message, in the same order as `messages`.
+ * Returns one SendResult per input message, in input order.
  */
 export async function sendBatch(
   client: ExpoClient,
   messages: ExpoPushMessage[],
-  chunks: ExpoPushMessage[][],
+  network: Network = currentNetwork(),
 ): Promise<SendResult[]> {
-  const results: SendResult[] = [];
+  if (messages.length === 0) return [];
 
-  // Send each chunk as one HTTP request. Expo returns one ticket per message
-  // in the same order as the request body.
+  const hashes = messages.map((message) => hashPushToken(message.to));
+  const registrations = await tokensByHash(network, [...new Set(hashes)]);
+
+  const results: SendResult[] = messages.map((_, index) => ({
+    ok: false,
+    ticket: inactiveTokenTicket(),
+    index,
+    error: "DeviceNotRegistered",
+  }));
+
+  const pending: Array<{ message: ExpoPushMessage; index: number }> = [];
+  messages.forEach((message, index) => {
+    const registration = registrations.get(hashes[index]);
+    if (registration && registration.active === false) return;
+    pending.push({ message, index });
+  });
+
+  const chunks = chunkMessages(pending.map((entry) => entry.message));
+  let offset = 0;
+
   for (const chunk of chunks) {
-    const chunkMessages = chunk;
-    const tickets = await client.sendBatch(chunkMessages);
+    const entries = pending.slice(offset, offset + chunk.length);
 
-    // Write one PushTicket row per message so we can poll receipts later.
-    for (let i = 0; i < chunkMessages.length; i++) {
-      const message = chunkMessages[i];
+    await expoRateLimiter.acquire(chunk.length);
+    const tickets = await client.sendBatch(chunk);
+
+    for (let i = 0; i < entries.length; i++) {
+      const { message, index } = entries[i];
       const ticket = tickets[i];
-      const network: Network = (message as unknown as { network?: Network }).network ?? "testnet";
 
-      const stored = await storeTicket(
-        network,
-        message,
-        ticket,
-        undefined,
-      );
+      // Persist this chunk's tickets as soon as the chunk is accepted.
+      const stored = await storeTicket(network, message, ticket);
 
-      results.push({
+      results[index] = {
         ok: ticket.status === "ok",
         ticket,
-        index: results.length,
-        error: ticket.status === "error" && ticket.details?.error ? ticket.details.error : undefined,
-      });
+        index,
+        error:
+          ticket.status === "error" && ticket.details?.error
+            ? ticket.details.error
+            : undefined,
+      };
 
-      // If the ticket said DeviceNotRegistered, mark that token dead so it is
-      // skipped on future sends and eventually physically deleted by the
-      // scheduler.
       if (ticket.status === "error" && ticket.details?.error === "DeviceNotRegistered") {
-        await prisma.pushToken.updateMany({
-          where: {
-            network,
-            token: stored.tokenHash, // tokenHash is SHA-256 hex; matches the stored unique on PushToken
-          },
-          data: { active: false },
-        });
+        await deactivateToken(network, stored.tokenHash);
       }
     }
+
+    offset += chunk.length;
   }
 
   return results;

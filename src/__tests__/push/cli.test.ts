@@ -1,5 +1,9 @@
 import { describe, it, expect, jest } from "@jest/globals";
 
+// The push CLI imports the Prisma client; stub it so importing the module in a
+// test never constructs a real client.
+jest.mock("../../db", () => ({ prisma: {} }));
+
 // Mock the entire cli module so main() does not run on import.
 jest.mock("../../cli", () => ({
   parseArgs: jest.fn((argv: string[]) => {
@@ -55,5 +59,21 @@ describe("push/cli parseArgs", () => {
     expect(args["dry-run"]).toBe(true);
     expect(args["message"]).toBe('{"to":"t1"}');
     expect(args["limit"]).toBe(10);
+  });
+});
+
+describe("push/cli entrypoint guard", () => {
+  it("does not run main() when the module is imported", () => {
+    const exit = jest.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+    const error = jest.spyOn(console, "error").mockImplementation(() => {});
+
+    jest.isolateModules(() => {
+      require("../../push/cli");
+    });
+
+    expect(exit).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    exit.mockRestore();
+    error.mockRestore();
   });
 });

@@ -1,9 +1,8 @@
 import { describe, it, expect } from "@jest/globals";
-import { redactMessage, toRedacted } from "../../push/redact";
+import { redactMessage, toRedacted, toAuditMessage, sanitizeReceipt } from "../../push/redact";
 import { createHash } from "crypto";
 
 // ─── redactMessage ─────────────────────────────────────────────────────────────
-
 describe("redactMessage", () => {
   it("replaces the to field with a placeholder derived from the hash", () => {
     const message = {
@@ -43,15 +42,71 @@ describe("redactMessage", () => {
   });
 });
 
-// ─── toRedacted ───────────────────────────────────────────────────────────────
+// ─── toAuditMessage ───────────────────────────────────────────────────────────
+describe("toAuditMessage", () => {
+  it("keeps delivery metadata but drops the token and notification text", () => {
+    const out = toAuditMessage(
+      {
+        to: "ExponentPushToken[secret]",
+        title: "private title",
+        body: "private body",
+        data: { twoFactorCode: "123456" },
+        badge: 1,
+        channelId: "alerts",
+        priority: "high",
+        ttl: 300,
+      },
+      "abcdef0123456789",
+    );
 
+    expect(out).toEqual({
+      to: "<hashed:abcdef01…>",
+      badge: 1,
+      channelId: "alerts",
+      priority: "high",
+      ttl: 300,
+    });
+    expect(JSON.stringify(out)).not.toContain("ExponentPushToken");
+    expect(JSON.stringify(out)).not.toContain("private");
+    expect(JSON.stringify(out)).not.toContain("123456");
+  });
+
+  it("leaves absent metadata out", () => {
+    expect(toAuditMessage({ to: "ExponentPushToken[x]" }, "0123456789abcdef")).toEqual({
+      to: "<hashed:01234567…>",
+    });
+  });
+});
+
+// ─── sanitizeReceipt ──────────────────────────────────────────────────────────
+describe("sanitizeReceipt", () => {
+  it("removes an echoed raw token from details", () => {
+    const out = sanitizeReceipt({
+      status: "error",
+      details: { error: "DeviceNotRegistered", expoPushToken: "ExponentPushToken[dead]" },
+    });
+    expect(out).toEqual({ status: "error", details: { error: "DeviceNotRegistered" } });
+  });
+
+  it("leaves receipts without details unchanged", () => {
+    expect(sanitizeReceipt({ status: "ok" })).toEqual({ status: "ok" });
+  });
+
+  it("does not mutate the original receipt", () => {
+    const receipt = { status: "ok", details: { expoPushToken: "raw" } };
+    sanitizeReceipt(receipt);
+    expect(receipt.details.expoPushToken).toBe("raw");
+  });
+});
+
+// ─── toRedacted ───────────────────────────────────────────────────────────────
 describe("toRedacted", () => {
   it("returns a RedactedPushTicket with a redacted message and the token label", () => {
     const ticket = {
       id: 7,
       network: "mainnet",
       ticketId: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA",
-      message: { to: "ExponentPushToken[secret]", title: "Hi", body: "body" },
+      message: { to: "<hashed:old…>", title: "Hi", body: "body" },
       status: "ok",
       details: null,
       createdAt: new Date("2025-03-01T00:00:00Z"),
@@ -59,7 +114,7 @@ describe("toRedacted", () => {
       receipt: null,
       tokenLabel: "alice",
     };
-    const hash = createHash("sha256").update(ticket.message.to).digest("hex");
+    const hash = createHash("sha256").update("ExponentPushToken[secret]").digest("hex");
     const out = toRedacted(ticket, hash);
 
     expect(out.id).toBe(7);
@@ -78,7 +133,7 @@ describe("toRedacted", () => {
       id: 8,
       network: "testnet",
       ticketId: null,
-      message: { to: "ExponentPushToken[err]" },
+      message: { to: "<hashed:err…>" },
       status: "error",
       details: { error: "DeviceNotRegistered" },
       createdAt: new Date(),

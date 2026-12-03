@@ -13,6 +13,8 @@ import { startOrderReconciliationJob } from "./jobs/orderReconciliation";
 import { startDiscordRolesJob } from "./discord/sync";
 import { initTokenCache } from "./tokenCache";
 import { enabledNetworks } from "./network";
+import { ExpoClient } from "./push/expoClient";
+import { createReceiptScheduler, type PushScheduler } from "./push/scheduler";
 import { isDatabaseUnreachable, onlyAddsUniqueConstraints, pushSchema } from "./schemaGuard";
 import { auditMigrationHistory, missingSchemaObjects } from "./schemaState";
 import { startOhlcRefreshWorker } from "./workers/ohlc-refresh";
@@ -246,6 +248,7 @@ async function main() {
   const shutdown = async (signal: string) => {
     logger.info("shutdown.received", { route: "startup", status: 0, durationMs: 0, requestId: bootId, signal });
     stopOhlcRefreshWorker?.();
+    pushScheduler?.stop();
     await prisma.$disconnect();
     process.exit(0);
   };
@@ -268,6 +271,32 @@ async function main() {
     logger.info("server.graphql_ready", { route: "startup", status: 0, durationMs: 0, requestId: bootId, path: SUBSCRIPTIONS_PATH });
   });
 
+  // ── Start the Expo receipt poller ─────────────────────────────────────────
+  // Receipts are polled through the same Expo client the sender uses. Push is
+  // operational without EXPO_ACCESS_TOKEN (Expo only requires it when push
+  // security is enabled), so an absent token must not block startup: the
+  // scheduler catches every sweep error and the next tick retries. The
+  // immediate first tick is backgrounded, never awaited here.
+  let pushScheduler: PushScheduler | undefined;
+  try {
+    pushScheduler = createReceiptScheduler(new ExpoClient());
+    pushScheduler.start();
+    logger.info("push.receipt_scheduler.started", {
+      route: "startup",
+      status: 0,
+      durationMs: 0,
+      requestId: bootId,
+    });
+  } catch (err) {
+    logger.error("push.receipt_scheduler.start_failed", {
+      route: "startup",
+      status: 0,
+      durationMs: 0,
+      requestId: bootId,
+      errorName: (err as Error)?.name ?? "unknown error",
+    });
+  }
+
   // ── Start webhook worker ───────────────────────────────────────────────────
   startWebhookWorker();
 
@@ -285,6 +314,7 @@ async function main() {
   // API-only deployments skip the indexer, so without this explicit seed their
   // displayAmount values would silently fall back to 7 decimals for every token.
   await Promise.all(enabledNetworks().map((network) => initTokenCache(network)));
+
 
   // Opt in only after the OHLC tables and refresh functions are available.
   const ohlcIntervalMs = getOhlcRefreshIntervalMs();

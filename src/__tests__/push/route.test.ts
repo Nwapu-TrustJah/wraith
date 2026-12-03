@@ -3,6 +3,8 @@ import express from "express";
 import request from "supertest";
 import { createPushRouter, pushMessageSchema } from "../../push/route";
 import { createOpsRouter } from "../../api/ops";
+import { networkMiddleware } from "../../middleware/network";
+import { hashPushToken } from "../../push/store";
 
 // Mock DB for route tests.
 jest.mock("../../db", () => ({
@@ -15,7 +17,8 @@ jest.mock("../../db", () => ({
     pushToken: {
       findUnique: jest.fn().mockResolvedValue(null as never),
       findMany: jest.fn().mockResolvedValue([] as never),
-      updateMany: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 0 } as never),
+      upsert: jest.fn(),
     },
     $transaction: jest.fn(async (ops: Promise<unknown>[]) => Promise.all(ops)),
   },
@@ -31,21 +34,28 @@ jest.mock("../../push/index", () => ({
 const { prisma: mockPrisma } = require("../../db");
 const { sendBatch: mockSendBatch } = require("../../push/index");
 
-import type { SendResult } from "../../push/index";
+function makeApp() {
+  const app = express();
+  app.use(express.json());
+  app.use(networkMiddleware);
+  app.use("/ops", createOpsRouter());
+  return app;
+}
 
 describe("ops token gate (POST /ops/push through createOpsRouter)", () => {
   let app: express.Application;
 
   beforeEach(() => {
     process.env.OPS_TOKEN = "test-token-123";
+    process.env.NETWORKS = "testnet,mainnet";
     jest.clearAllMocks();
-    app = express();
-    app.use(express.json());
-    app.use("/ops", createOpsRouter());
+    (mockPrisma.pushToken.findMany as any).mockResolvedValue([]);
+    app = makeApp();
   });
 
   afterEach(() => {
     delete process.env.OPS_TOKEN;
+    delete process.env.NETWORKS;
   });
 
   it("accepts the matching token", async () => {
@@ -103,7 +113,6 @@ describe("ops token gate (POST /ops/push through createOpsRouter)", () => {
   });
 });
 
-
 describe("pushMessageSchema", () => {
   it("accepts a valid message", () => {
     expect(pushMessageSchema.safeParse({ to: "ExponentPushToken[abc]" }).success).toBe(true);
@@ -157,18 +166,20 @@ describe("createPushRouter (HTTP)", () => {
 
   beforeEach(() => {
     process.env.OPS_TOKEN = "test-token-123";
+    process.env.NETWORKS = "testnet,mainnet";
     jest.clearAllMocks();
     (mockPrisma.pushTicket.findMany as any).mockResolvedValue([]);
+    (mockPrisma.pushToken.findMany as any).mockResolvedValue([]);
+    (mockPrisma.pushToken.updateMany as any).mockResolvedValue({ count: 1 });
     (mockSendBatch as any).mockResolvedValue([
       { ok: true, ticket: { status: "ok", id: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA" }, index: 0 },
     ]);
-    app = express();
-    app.use(express.json());
-    app.use("/ops", createOpsRouter());
+    app = makeApp();
   });
 
   afterEach(() => {
     delete process.env.OPS_TOKEN;
+    delete process.env.NETWORKS;
   });
 
   it("POST /ops/push returns 401 without an ops token", async () => {
@@ -200,18 +211,24 @@ describe("createPushRouter (HTTP)", () => {
     expect(mockSendBatch).not.toHaveBeenCalled();
   });
 
-  it("POST /ops/push returns 202 for a valid single message", async () => {
+  it("POST /ops/push sends on the default network", async () => {
     const res = await request(app)
       .post("/ops/push")
       .set("Authorization", "Bearer test-token-123")
       .send({ to: "ExponentPushToken[abc]", title: "Hi" });
     expect(res.status).toBe(202);
-    expect(res.body.ok).toBe(true);
     expect(res.body.queued).toBe(1);
-    expect(res.body.tickets).toEqual([
-      { ok: true, ticket: { status: "ok", id: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA" }, index: 0 },
-    ]);
     expect(mockSendBatch).toHaveBeenCalledTimes(1);
+    expect(mockSendBatch.mock.calls[0][2]).toBe("testnet");
+  });
+
+  it("POST /ops/push resolves the request network", async () => {
+    const res = await request(app)
+      .post("/ops/push?network=mainnet")
+      .set("Authorization", "Bearer test-token-123")
+      .send({ to: "ExponentPushToken[abc]", title: "Hi" });
+    expect(res.status).toBe(202);
+    expect(mockSendBatch.mock.calls[0][2]).toBe("mainnet");
   });
 
   it("POST /ops/push returns 202 for an array of messages", async () => {
@@ -228,31 +245,60 @@ describe("createPushRouter (HTTP)", () => {
       ]);
     expect(res.status).toBe(202);
     expect(res.body.queued).toBe(2);
-    expect(res.body.tickets).toEqual([
-      { ok: true, ticket: { status: "ok", id: "ticket-a" }, index: 0 },
-      { ok: true, ticket: { status: "ok", id: "ticket-b" }, index: 1 },
-    ]);
+    expect(res.body.tickets).toHaveLength(2);
     expect(mockSendBatch).toHaveBeenCalledTimes(1);
   });
 
-  it("POST /ops/push returns 202 when some tickets error", async () => {
-    (mockSendBatch as any).mockResolvedValue([
-      { ok: true, ticket: { status: "ok", id: "ticket-ok" }, index: 0 },
-      { ok: false, ticket: { status: "error", id: null, details: { error: "DeviceNotRegistered" } }, index: 1, error: "DeviceNotRegistered" },
-    ]);
+  it("POST /ops/push/tokens stores only the hash and never echoes the raw token", async () => {
+    const raw = "ExponentPushToken[register-me]";
+    (mockPrisma.pushToken.upsert as any).mockResolvedValue({
+      token: hashPushToken(raw),
+      label: "user-42",
+      active: true,
+    });
+
     const res = await request(app)
-      .post("/ops/push")
+      .post("/ops/push/tokens")
       .set("Authorization", "Bearer test-token-123")
-      .send([
-        { to: "ExponentPushToken[a]", title: "A" },
-        { to: "ExponentPushToken[b]", title: "B" },
-      ]);
-    expect(res.status).toBe(202);
-    expect(res.body.queued).toBe(2);
-    expect(res.body.tickets).toEqual([
-      { ok: true, ticket: { status: "ok", id: "ticket-ok" }, index: 0 },
-      { ok: false, ticket: { status: "error", id: null, details: { error: "DeviceNotRegistered" } }, index: 1, error: "DeviceNotRegistered" },
-    ]);
+      .send({ token: raw, label: "user-42" });
+
+    const expectedHash = hashPushToken(raw);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      ok: true,
+      tokenHash: expectedHash,
+      label: "user-42",
+      active: true,
+    });
+    expect(JSON.stringify(res.body)).not.toContain(raw);
+    expect(mockPrisma.pushToken.upsert).toHaveBeenCalledWith({
+      where: { network_token: { network: "testnet", token: expectedHash } },
+      create: { network: "testnet", token: expectedHash, label: "user-42", active: true },
+      update: { active: true, label: "user-42" },
+    });
+  });
+
+  it("POST /ops/push/tokens resolves the request network", async () => {
+    (mockPrisma.pushToken.upsert as any).mockResolvedValue({
+      token: "hash",
+      label: null,
+      active: true,
+    });
+    const res = await request(app)
+      .post("/ops/push/tokens?network=mainnet")
+      .set("Authorization", "Bearer test-token-123")
+      .send({ token: "ExponentPushToken[x]" });
+    expect(res.status).toBe(200);
+    expect(mockPrisma.pushToken.upsert.mock.calls[0][0].where.network_token.network).toBe("mainnet");
+  });
+
+  it("POST /ops/push/tokens rejects a missing token", async () => {
+    const res = await request(app)
+      .post("/ops/push/tokens")
+      .set("Authorization", "Bearer test-token-123")
+      .send({ label: "no token" });
+    expect(res.status).toBe(400);
+    expect(mockPrisma.pushToken.upsert).not.toHaveBeenCalled();
   });
 
   it("GET /ops/push/tickets returns 401 without an ops token", async () => {
@@ -260,27 +306,31 @@ describe("createPushRouter (HTTP)", () => {
     expect(res.status).toBe(401);
   });
 
-  it("GET /ops/push/tickets returns 200 with an ops token", async () => {
+  it("GET /ops/push/tickets returns 200 with a redacted recipient", async () => {
+    const hash = hashPushToken("ExponentPushToken[abc]");
     (mockPrisma.pushTicket.findMany as any).mockResolvedValueOnce([
       {
         id: 1,
         network: "testnet",
         ticketId: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA",
-        message: { to: "ExponentPushToken[abc]", title: "Hi" },
+        tokenHash: hash,
+        message: { to: "<hashed:deadbeef…>", badge: 2 },
         status: "ok",
         details: null,
         createdAt: new Date("2025-01-01T00:00:00Z"),
         receiptAt: null,
         receipt: null,
-        tokenHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       },
     ]);
+    (mockPrisma.pushToken.findMany as any).mockResolvedValueOnce([{ token: hash, label: "alice" }]);
+
     const res = await request(app)
       .get("/ops/push/tickets")
       .set("Authorization", "Bearer test-token-123");
     expect(res.status).toBe(200);
     expect(res.body.tickets).toHaveLength(1);
     expect(res.body.tickets[0].message.to).toMatch(/^<hashed/);
+    expect(res.body.tickets[0].tokenLabel).toBe("alice");
   });
 
   it("DELETE /ops/push/tokens/:tokenHash returns 400 for a non-hex hash", async () => {
@@ -291,8 +341,8 @@ describe("createPushRouter (HTTP)", () => {
     expect(res.body.error).toBe("tokenHash must be a 64-char hex string");
   });
 
-  it("DELETE /ops/push/tokens/:tokenHash returns 404 when the token is not found", async () => {
-    (mockPrisma.pushTicket.findMany as any).mockResolvedValueOnce([]);
+  it("DELETE /ops/push/tokens/:tokenHash returns 404 when no row matches", async () => {
+    (mockPrisma.pushToken.updateMany as any).mockResolvedValueOnce({ count: 0 });
     const res = await request(app)
       .delete("/ops/push/tokens/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
       .set("Authorization", "Bearer test-token-123");
@@ -300,21 +350,15 @@ describe("createPushRouter (HTTP)", () => {
     expect(res.body.error).toBe("token not found");
   });
 
-  it("DELETE /ops/push/tokens/:tokenHash marks the token inactive", async () => {
-    (mockPrisma.pushTicket.findMany as any).mockResolvedValueOnce([
-      { id: 1, network: "testnet", ticketId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
-    ]);
-    mockPrisma.pushToken.updateMany.mockResolvedValueOnce({ count: 1 });
+  it("DELETE /ops/push/tokens/:tokenHash deactivates the row by hash and network", async () => {
+    const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const res = await request(app)
-      .delete("/ops/push/tokens/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+      .delete(`/ops/push/tokens/${hash}?network=mainnet`)
       .set("Authorization", "Bearer test-token-123");
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
     expect(mockPrisma.pushToken.updateMany).toHaveBeenCalledWith({
-      where: {
-        network: "testnet",
-        token: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      },
+      where: { network: "mainnet", token: hash },
       data: { active: false },
     });
   });

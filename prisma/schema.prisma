@@ -755,8 +755,10 @@ model PushToken {
   // Which chain the subscriber belongs to.
   network   String   @default("testnet")
 
-  // The raw Expo push token exactly as the app printed it (e.g.
-  // ExponentPushToken[...]). Stored as text so we never re-parse or mutate it.
+  // SHA-256 hex of the raw Expo push token (e.g. ExponentPushToken[...]).
+  // The raw token is never persisted: registration hashes it before the
+  // upsert, and every send/receipt lookup hashes the token it was given. This
+  // keeps the device credential out of the database, its backups and its dumps.
   token     String
 
   // Optional label to make the table readable in ops (e.g. a user id, a tenant,
@@ -792,9 +794,10 @@ model PushTicket {
   // that short-circuited the request).
   ticketId String?
 
-  // Hash of the token we sent to, so a ticket can be looked up without storing
-  // the raw token here (the raw token lives in PushToken only). Hash is SHA-256
-  // hex, matching the access-token pattern used elsewhere in the codebase.
+  // SHA-256 hex of the token we sent to. This is the same value stored in
+  // PushToken.token, so ticket lookups, DeviceNotRegistered deactivation and
+  // DELETE /ops/push/tokens/:tokenhash all match the row that exists. The raw
+  // device token is never stored.
   tokenHash String
 
   // Canonical copy of the message row at send time, so a replay or audit does
