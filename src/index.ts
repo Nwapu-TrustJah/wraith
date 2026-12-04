@@ -245,6 +245,10 @@ async function main() {
 
   // ── Graceful shutdown ──────────────────────────────────────────────────────
   let stopOhlcRefreshWorker: (() => void) | undefined;
+  // Declared before the shutdown handler, not where it is started further
+  // down: a signal that arrives in between would otherwise hit a variable that
+  // does not exist yet, and the handler would throw instead of shutting down.
+  let pushScheduler: PushScheduler | undefined;
   const shutdown = async (signal: string) => {
     logger.info("shutdown.received", { route: "startup", status: 0, durationMs: 0, requestId: bootId, signal });
     stopOhlcRefreshWorker?.();
@@ -277,7 +281,6 @@ async function main() {
   // security is enabled), so an absent token must not block startup: the
   // scheduler catches every sweep error and the next tick retries. The
   // immediate first tick is backgrounded, never awaited here.
-  let pushScheduler: PushScheduler | undefined;
   try {
     pushScheduler = createReceiptScheduler(new ExpoClient());
     pushScheduler.start();

@@ -43,18 +43,21 @@ export function createPushRouter(): Router {
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const input = req.body;
-        let messages: unknown[];
+        // The parsed value is what gets sent, never the raw body: parsing trims
+        // the token and drops keys the schema does not name, so nothing a
+        // caller adds is forwarded to Expo or kept in the audit row.
+        const messages: unknown[] = [];
 
         if (Array.isArray(input)) {
-          messages = input;
-          for (let i = 0; i < messages.length; i++) {
-            const parsed = pushMessageSchema.safeParse(messages[i]);
+          for (let i = 0; i < input.length; i++) {
+            const parsed = pushMessageSchema.safeParse(input[i]);
             if (!parsed.success) {
               res
                 .status(400)
                 .json({ error: parsed.error.issues[0]?.message ?? "invalid message at index " + i });
               return;
             }
+            messages.push(parsed.data);
           }
         } else {
           const parsed = pushMessageSchema.safeParse(input);
@@ -62,7 +65,7 @@ export function createPushRouter(): Router {
             res.status(400).json({ error: parsed.error.issues[0]?.message ?? "invalid body" });
             return;
           }
-          messages = [input];
+          messages.push(parsed.data);
         }
 
         const rateCheck = checkBatchSize([{ length: messages.length }]);

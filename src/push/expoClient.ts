@@ -83,44 +83,52 @@ export class ExpoClient {
       this.assertPayloadSize(message);
     }
 
+    // Tickets come back in message order. When Expo rate-limits some of them,
+    // only those are sent again. Resending the whole batch would deliver a
+    // second copy to every device whose ticket was already "ok".
+    const tickets: ExpoPushTicket[] = new Array(messages.length);
+    let pending = messages.map((_, index) => index);
     let attempt = 0;
     while (true) {
       attempt++;
-      const response = await this._postWithRetry(messages);
-      const json = (await response.json().catch(() => null)) as ExpoSendResponse | null;
-
-      if (!response.ok) {
-        throw new ExpoSendError(
-          response.status,
-          describeExpoError(json) ?? response.statusText ?? "expo request failed",
-        );
-      }
-
-      const tickets = normalizeData(json?.data);
-      if (!tickets) {
-        throw new ExpoSendError(response.status, "expected data array or ticket object");
-      }
-
-      if (tickets.length !== messages.length) {
-        throw new ExpoSendError(
-          response.status,
-          `expected ${messages.length} tickets, got ${tickets.length}`,
-        );
-      }
-
-      // Expo can answer 200 with ticket-level rate-limit errors. Backing off
-      // and retrying the batch is what the veil sender did; success tickets
-      // are not persisted until the batch is accepted.
-      const rateLimited = tickets.some(
-        (ticket) => ticket.status === "error" && ticket.details?.error === "MessageRateExceeded",
-      );
-      if (rateLimited && attempt <= MAX_RATE_LIMIT_RETRIES) {
-        await this._sleep(backoffForAttempt(attempt));
-        continue;
-      }
-
-      return tickets;
+      const got = await this._sendOnce(pending.map((index) => messages[index]));
+      const limited: number[] = [];
+      got.forEach((ticket, position) => {
+        const index = pending[position];
+        tickets[index] = ticket;
+        if (ticket.status === "error" && ticket.details?.error === "MessageRateExceeded") {
+          limited.push(index);
+        }
+      });
+      if (limited.length === 0 || attempt > MAX_RATE_LIMIT_RETRIES) return tickets;
+      await this._sleep(backoffForAttempt(attempt));
+      pending = limited;
     }
+  }
+
+  /** One request to Expo for these messages, returning one ticket per message. */
+  private async _sendOnce(messages: ExpoPushMessage[]): Promise<ExpoPushTicket[]> {
+    const response = await this._postWithRetry(messages);
+    const json = (await response.json().catch(() => null)) as ExpoSendResponse | null;
+
+    if (!response.ok) {
+      throw new ExpoSendError(
+        response.status,
+        describeExpoError(json) ?? response.statusText ?? "expo request failed",
+      );
+    }
+
+    const tickets = normalizeData(json?.data);
+    if (!tickets) {
+      throw new ExpoSendError(response.status, "expected data array or ticket object");
+    }
+    if (tickets.length !== messages.length) {
+      throw new ExpoSendError(
+        response.status,
+        `expected ${messages.length} tickets, got ${tickets.length}`,
+      );
+    }
+    return tickets;
   }
 
   /**

@@ -157,6 +157,36 @@ describe("ExpoClient retry behaviour", () => {
     expect(tickets[0].status).toBe("ok");
   }, 10000);
 
+  it("resends only the rate-limited message, not the ones already accepted", async () => {
+    const bodies: unknown[] = [];
+    const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>(async (_url, init) => {
+      bodies.push(JSON.parse(String(init.body)));
+      if (bodies.length === 1) {
+        return okResponse([
+          { status: "ok", id: "first" },
+          { status: "error", details: { error: "MessageRateExceeded" } },
+          { status: "ok", id: "third" },
+        ]);
+      }
+      return okResponse([{ status: "ok", id: "second" }]);
+    });
+    const client = new ExpoClient({ fetchImpl });
+    const messages = [
+      { to: "ExponentPushToken[a]" },
+      { to: "ExponentPushToken[b]" },
+      { to: "ExponentPushToken[c]" },
+    ];
+
+    const tickets = await client.sendBatch(messages);
+
+    // The retry carries the one limited message. Sending all three again would
+    // deliver a second notification to the two devices already accepted.
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).toEqual([messages[1]]);
+    // And the tickets still line up with the messages they answer.
+    expect(tickets.map((t) => t.id)).toEqual(["first", "second", "third"]);
+  }, 10000);
+
   it("retries on 5xx", async () => {
     let callCount = 0;
     const fetchImpl = jest.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => {
